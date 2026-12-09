@@ -40,7 +40,7 @@ public final class MainActivity extends Activity implements Emulator.Listener {
     private Emulator emu;
 
     /** Keypad matrix positions (row, col), as wired in the phone (see c/t369gui.c). */
-    private static final int[] UP = {0, 0}, DOWN = {1, 5}, LEFT = {0, 2}, RIGHT = {0, 4}, OK = {0, 3},
+    private static final int[] UP = {0, 0}, DOWN = {1, 3}, LEFT = {0, 2}, RIGHT = {0, 4}, OK = {0, 3},
             LSOFT = {1, 0}, RSOFT = {0, 1}, SEND = {1, 2}, CLEAR = {1, 4}, VOLUP = {4, 4}, VOLDOWN = {4, 3},
             STAR = {2, 3}, HASH = {2, 4};
     private static final int[][] DIGITS = {{2, 0}, {2, 1}, {2, 2}, {3, 0}, {3, 1}, {3, 2}, {3, 3}, {4, 0}, {4, 1}, {3, 4}};

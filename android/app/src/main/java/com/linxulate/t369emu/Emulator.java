@@ -69,17 +69,17 @@ final class Emulator implements Runnable {
             return;
         }
         double hz = Native.clockHz();
-        int minBuf = AudioTrack.getMinBufferSize(32000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        int minBuf = AudioTrack.getMinBufferSize(Native.AUDIO_RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
         AudioTrack audio = new AudioTrack.Builder()
                 .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME)
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                .setAudioFormat(new AudioFormat.Builder().setSampleRate(32000)
+                .setAudioFormat(new AudioFormat.Builder().setSampleRate(Native.AUDIO_RATE)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                .setBufferSizeInBytes(Math.max(minBuf * 2, 32000 * 4 / 5))   // >= 200 ms
+                .setBufferSizeInBytes(Math.max(minBuf * 2, Native.AUDIO_RATE * 4 / 5))   // >= 200 ms
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build();
         audio.play();
-        short[] pcm = new short[32000];
+        short[] pcm = new short[Native.AUDIO_RATE];
         ByteBuffer frame = ByteBuffer.allocateDirect(Native.SCREEN_W * Native.SCREEN_H * 2).order(ByteOrder.LITTLE_ENDIAN);
 
         long baseT = System.nanoTime(), baseClock = Native.clock(h);

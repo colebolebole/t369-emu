@@ -96,7 +96,7 @@ static const struct { const char *name; unsigned row, col; } KEYS[] = {
     {"3", 3, 0}, {"4", 3, 1}, {"5", 3, 2}, {"6", 3, 3}, {"9", 3, 4},
     {"7", 4, 0}, {"8", 4, 1},
     {"clear", 1, 4}, {"lsoft", 1, 0}, {"rsoft", 0, 1}, {"send", 1, 2},
-    {"ok", 0, 3}, {"left", 0, 2}, {"right", 0, 4}, {"up", 0, 0}, {"down", 1, 5},
+    {"ok", 0, 3}, {"left", 0, 2}, {"right", 0, 4}, {"up", 0, 0}, {"down", 1, 3},
     {"volup", 4, 4}, {"voldown", 4, 3},
 };
 /* "R,C" or a key name -> matrix position */
@@ -327,7 +327,7 @@ int main(int argc, char **argv) {
     {
         unsigned long long periods = 0, frames = 0;
         t369_audio_stats(e, &periods, &frames);
-        if (periods) printf("== sound: %llu periods played (%.1f s of audio)%c", periods, wav.rate ? (double)frames / wav.rate : frames / 32000.0, 10);
+        if (periods) printf("== sound: %llu periods played (about %.1f s of audio)%c", periods, periods * 0.04, 10);   /* 40 ms periods */
         if (wav.f) { if (wav.rate) wav_header(&wav); fclose(wav.f); }
     }
     if (path_fn) { printf("\n"); t369_print_path(e, stdout); }

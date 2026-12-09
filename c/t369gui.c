@@ -19,7 +19,7 @@
 
 typedef struct { int vk; int row, col; const char *label; } keymap;
 static const keymap KEYS[] = {
-    {VK_UP, 0, 0, "Up"}, {VK_DOWN, 1, 5, "Down"}, {VK_LEFT, 0, 2, "Left"}, {VK_RIGHT, 0, 4, "Right"},
+    {VK_UP, 0, 0, "Up"}, {VK_DOWN, 1, 3, "Down"}, {VK_LEFT, 0, 2, "Left"}, {VK_RIGHT, 0, 4, "Right"},
     {VK_RETURN, 0, 3, "OK"}, {VK_F1, 1, 0, "Left soft"}, {VK_F2, 0, 1, "Right soft"},
     {VK_F3, 1, 2, "Call / Send"}, {VK_BACK, 1, 4, "Clear / Back"},
     {VK_PRIOR, 4, 4, "Volume up"}, {VK_NEXT, 4, 3, "Volume down"},

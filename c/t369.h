@@ -52,6 +52,7 @@ void t369_set_fake_audio(t369 *e, bool on);
 void t369_set_fw_log(t369 *e, void *f, const uint8_t *procs, int nprocs);
 /* Emulated DSP audio output: plays the firmware's PCM stream (interleaved 16-bit), handing each
  * 40 ms period to fn as it is played in emulated time. fn may be NULL (sound runs, nothing heard). */
+#define T369_AUDIO_RATE 48000   /* every stream is converted to this rate, stereo */
 typedef void (*t369_pcm_fn)(void *ud, const int16_t *frames, int nframes, int channels, int rate);
 void t369_set_audio_out(t369 *e, t369_pcm_fn fn, void *ud);
 /* Fast mode: run slices end on the emulated clock instead of Unicorn's per-instruction count, and

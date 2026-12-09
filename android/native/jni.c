@@ -7,7 +7,7 @@
 #include "t369.h"
 
 #define TAG "t369"
-#define AUDIO_CAP (32000 * 2 * 2)   /* 2 s of 32 kHz stereo samples */
+#define AUDIO_CAP (T369_AUDIO_RATE * 2 * 2)   /* 2 s of stereo samples */
 
 typedef struct {
     t369 *e;
@@ -34,7 +34,7 @@ JNIEXPORT jlong JNICALL Java_com_linxulate_t369emu_Native_create(JNIEnv *env, jc
     (*env)->ReleaseStringUTFChars(env, fwDir, fw);
     if (!e) { __android_log_print(ANDROID_LOG_ERROR, TAG, "create failed: %s", err ? err : "?"); return 0; }
     handle *h = calloc(1, sizeof *h);
-    h->e = e; h->audio = calloc(AUDIO_CAP, sizeof(int16_t)); h->rate = 32000; h->channels = 2;
+    h->e = e; h->audio = calloc(AUDIO_CAP, sizeof(int16_t)); h->rate = T369_AUDIO_RATE; h->channels = 2;
     if (disk) {
         const char *d = (*env)->GetStringUTFChars(env, disk, NULL);
         if (!t369_set_disk_image(e, d)) __android_log_print(ANDROID_LOG_WARN, TAG, "no disk image at %s", d);
@@ -91,7 +91,7 @@ JNIEXPORT void JNICALL Java_com_linxulate_t369emu_Native_key(JNIEnv *env, jclass
     t369_key(((handle *)(intptr_t)hp)->e, row, col, down);
 }
 
-/* Moves up to buf.length queued audio samples (interleaved 16-bit, 32 kHz stereo) into buf. */
+/* Moves up to buf.length queued audio samples (interleaved 16-bit stereo at T369_AUDIO_RATE) into buf. */
 JNIEXPORT jint JNICALL Java_com_linxulate_t369emu_Native_readAudio(JNIEnv *env, jclass cls, jlong hp, jshortArray buf) {
     (void)cls;
     handle *h = (handle *)(intptr_t)hp;

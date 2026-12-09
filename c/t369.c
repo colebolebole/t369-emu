@@ -143,6 +143,7 @@ struct t369 {
     /* firmware debug log (trace function 0x204B1768) and kernel message log */
     FILE *fwlog; uint8_t msg_procs[32];  /* bitmap of process ids whose messages are logged */
     /* emulated DSP audio output (audio_tick) */
+    double rs_phase; int16_t rs_prev[2]; bool rs_have;   /* resampler state (audio_emit) */
     bool audio_out, aud_active, aud_armed; uint32_t dsp_irq, dsp_st, aud_target;
     uint64_t aud_next, aud_due, aud_periods, aud_frames, aud_underruns, aud_wait_since, aud_refires;
     uint32_t aud_pos, aud_ring, aud_size, aud_period, aud_rate, aud_ch;
@@ -1075,6 +1076,26 @@ void t369_set_fw_log(t369 *e, void *fp, const uint8_t *procs, int nprocs) {
  * tick (IRQ 20, every 2^18 clock) is taken to be the 4.615 ms GSM frame. */
 #define CLOCK_PER_MS (262144.0 / 4.615)
 static const uint32_t AUD_RATES[9] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000};
+/* Streams come at their own rates (MIDI 32 kHz, MP3 44.1 kHz, ...); everything is converted to one
+ * output format, T369_AUDIO_RATE Hz stereo, by linear interpolation, so consumers never reconfigure. */
+static void audio_emit(t369 *e, const int16_t *in, int frames) {
+    int16_t out[2 * 512]; int no = 0;
+    double step = (double)e->aud_rate / T369_AUDIO_RATE;
+    for (int i = 0; i < frames; i++) {
+        int16_t l = in[i * e->aud_ch], r = in[i * e->aud_ch + (e->aud_ch > 1)];
+        if (!e->rs_have) { e->rs_prev[0] = l; e->rs_prev[1] = r; e->rs_have = true; e->rs_phase = 0; }
+        while (e->rs_phase < 1.0) {                       /* output samples between prev and this input */
+            double f = e->rs_phase;
+            out[no++] = (int16_t)(e->rs_prev[0] + (l - e->rs_prev[0]) * f);
+            out[no++] = (int16_t)(e->rs_prev[1] + (r - e->rs_prev[1]) * f);
+            e->rs_phase += step;
+            if (no == 2 * 512) { if (e->pcm_fn) e->pcm_fn(e->pcm_ud, out, no / 2, 2, T369_AUDIO_RATE); no = 0; }
+        }
+        e->rs_phase -= 1.0;
+        e->rs_prev[0] = l; e->rs_prev[1] = r;
+    }
+    if (no && e->pcm_fn) e->pcm_fn(e->pcm_ud, out, no / 2, 2, T369_AUDIO_RATE);
+}
 static void audio_tick(t369 *e) {
     uint16_t st = 0; uint32_t cfg = 0;
     uc_mem_read(e->uc, AUD_STATE, &st, 2);
@@ -1089,7 +1110,9 @@ static void audio_tick(t369 *e) {
         uc_mem_read(e->uc, cfg + 0x10, &e->aud_size, 4);
         e->aud_rate = AUD_RATES[idx < 9 ? idx : 6]; e->aud_ch = ch ? 2 : 1;
         if (!e->aud_period || e->aud_size < e->aud_period || e->aud_size > 0x100000) { e->aud_next = e->clock + AUD_POLL; return; }
-        e->aud_active = true; e->aud_pos = 0;
+        e->aud_active = true; e->aud_pos = 0; e->rs_have = false;
+        if (e->fwlog) fprintf(e->fwlog, "%12llu DSP audio stream: %u Hz, %u ch, ring %08x size %x, period %x%c", (unsigned long long)e->clock,
+                              e->aud_rate, e->aud_ch, e->aud_ring, e->aud_size, e->aud_period, 10);
         e->aud_due = e->clock + step_clock;
     }
     if (e->clock < e->aud_due) { e->aud_next = e->aud_due; return; }
@@ -1121,7 +1144,7 @@ static void audio_tick(t369 *e) {
         uc_mem_read(e->uc, e->aud_ring + e->aud_pos, (uint8_t *)buf + done, chunk);
         done += chunk; e->aud_pos = (e->aud_pos + chunk) % e->aud_size;
     }
-    if (e->pcm_fn && n) e->pcm_fn(e->pcm_ud, buf, (int)(n / frame_bytes), (int)e->aud_ch, (int)e->aud_rate);
+    if (n) audio_emit(e, buf, (int)(n / frame_bytes));
     e->aud_frames += n / frame_bytes;
     if (n == left) {
         e->aud_armed = false;
@@ -1130,7 +1153,8 @@ static void audio_tick(t369 *e) {
         e->dsp_irq |= 0x400;
         t369_raise_irq(e, 19);
     }
-    e->aud_due += step_clock;
+    /* charge the time of the samples actually played (a period isn't always whole 5 ms steps) */
+    e->aud_due += n ? (uint64_t)((double)(n / frame_bytes) * 1000.0 / e->aud_rate * CLOCK_PER_MS) : step_clock / 4;
     e->aud_next = e->aud_due;
 }
 /* The DSP boot (0x202C0778) is skipped: there is no DSP core, and its busy-wait retries starved

@@ -9,6 +9,8 @@ final class Native {
     }
 
     static final int SCREEN_W = 240, SCREEN_H = 320;
+    /** Sound comes out as 16-bit stereo at this rate (T369_AUDIO_RATE in t369.h). */
+    static final int AUDIO_RATE = 48000;
 
     private Native() {}
 
@@ -24,6 +26,6 @@ final class Native {
     /** Copies the 240x320 RGB565 screen into a direct buffer; false until the screen is up. */
     static native boolean screen(long h, ByteBuffer rgb565);
     static native void key(long h, int row, int col, boolean down);
-    /** Moves queued sound (interleaved 16-bit stereo, 32 kHz) into buf; returns the sample count. */
+    /** Moves queued sound (interleaved 16-bit stereo, AUDIO_RATE) into buf; returns the sample count. */
     static native int readAudio(long h, short[] buf);
 }
