@@ -91,16 +91,19 @@ JNIEXPORT void JNICALL Java_com_linxulate_t369emu_Native_key(JNIEnv *env, jclass
     t369_key(((handle *)(intptr_t)hp)->e, row, col, down);
 }
 
-/* Moves up to buf.length queued audio samples (interleaved 16-bit stereo at T369_AUDIO_RATE) into buf. */
-JNIEXPORT jint JNICALL Java_com_linxulate_t369emu_Native_readAudio(JNIEnv *env, jclass cls, jlong hp, jshortArray buf) {
+/* Moves queued audio samples (interleaved 16-bit stereo at T369_AUDIO_RATE) into buf[offset..];
+ * returns how many (whole stereo frames only). */
+JNIEXPORT jint JNICALL Java_com_linxulate_t369emu_Native_readAudio(JNIEnv *env, jclass cls, jlong hp, jshortArray buf, jint offset) {
     (void)cls;
     handle *h = (handle *)(intptr_t)hp;
-    jsize cap = (*env)->GetArrayLength(env, buf);
+    jsize cap = (*env)->GetArrayLength(env, buf) - offset;
     int n = h->audio_n < cap ? h->audio_n : cap;
-    if (n <= 0) return 0;
-    jshort *dst = (*env)->GetShortArrayElements(env, buf, NULL);
-    for (int i = 0; i < n; i++) { dst[i] = h->audio[h->audio_r]; h->audio_r = (h->audio_r + 1) % AUDIO_CAP; }
+    n &= ~1;
+    if (n <= 0 || offset < 0) return 0;
+    int first = AUDIO_CAP - h->audio_r < n ? AUDIO_CAP - h->audio_r : n;   /* up to the ring's end, then the rest */
+    (*env)->SetShortArrayRegion(env, buf, offset, first, h->audio + h->audio_r);
+    if (n > first) (*env)->SetShortArrayRegion(env, buf, offset + first, n - first, h->audio);
+    h->audio_r = (h->audio_r + n) % AUDIO_CAP;
     h->audio_n -= n;
-    (*env)->ReleaseShortArrayElements(env, buf, dst, 0);
     return n;
 }

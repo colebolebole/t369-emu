@@ -43,20 +43,34 @@ static const char *stop_reason;
 static char exe_dir[MAX_PATH];
 
 /* ---- sound: the phone's audio output (emulated DSP, t369_set_audio_out) played with waveOut.
- * Blocks of ~100 ms are queued as they are produced; when the emulator runs slower than real
- * time the device drains between blocks and the sound has gaps. M mutes. */
-#define SND_BLOCK_MS 100
-#define SND_NBUF 16
-static HWAVEOUT wave_out; static int snd_rate, snd_ch, muted;
+ * 20 ms blocks; playback starts (and restarts after running dry) only with a cushion of
+ * SND_START_BLOCKS queued, so scheduling jitter doesn't cut holes in the sound. Above SND_MAX_BLOCKS
+ * queued, new blocks are dropped (keeps the delay short). The main loop also nudges the emulator's
+ * pacing by the queue depth (snd_queued_ms), so the sound card's clock leads and the two never
+ * drift apart. M mutes. */
+#define SND_BLOCK_MS 20
+#define SND_NBUF 32
+#define SND_START_BLOCKS 4          /* 80 ms */
+#define SND_MAX_BLOCKS 15           /* 300 ms */
+static HWAVEOUT wave_out; static int snd_rate, snd_ch, muted, snd_running;
 static WAVEHDR snd_hdr[SND_NBUF]; static int16_t *snd_data[SND_NBUF]; static int snd_next;
 static int16_t *snd_acc; static int snd_acc_n, snd_acc_cap;
+static DWORD snd_last_tick;         /* when sound was last produced */
+static DWORD snd_pos, snd_pos_tick; /* device play position and when it last moved */
+static int snd_queued(void) {
+    int n = 0;
+    for (int i = 0; i < SND_NBUF; i++)
+        if ((snd_hdr[i].dwFlags & WHDR_PREPARED) && !(snd_hdr[i].dwFlags & WHDR_DONE)) n++;
+    return n;
+}
+static int snd_queued_ms(void) { return wave_out ? snd_queued() * SND_BLOCK_MS : 0; }
 static void snd_flush(void) {
     if (!wave_out || !snd_acc_n) return;
+    int queued = snd_queued();
+    if (snd_running && queued == 0) { waveOutPause(wave_out); snd_running = 0; }   /* ran dry: rebuild the cushion */
     WAVEHDR *h = &snd_hdr[snd_next];
-    if (h->dwFlags & WHDR_PREPARED) {
-        if (!(h->dwFlags & WHDR_DONE)) { snd_acc_n = 0; return; }       /* all buffers busy: drop */
-        waveOutUnprepareHeader(wave_out, h, sizeof *h);
-    }
+    if (queued >= SND_MAX_BLOCKS || ((h->dwFlags & WHDR_PREPARED) && !(h->dwFlags & WHDR_DONE))) { snd_acc_n = 0; return; }
+    if (h->dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(wave_out, h, sizeof *h);
     memcpy(snd_data[snd_next], snd_acc, (size_t)snd_acc_n * sizeof(int16_t));
     memset(h, 0, sizeof *h);
     h->lpData = (LPSTR)snd_data[snd_next]; h->dwBufferLength = (DWORD)snd_acc_n * sizeof(int16_t);
@@ -64,6 +78,7 @@ static void snd_flush(void) {
     waveOutWrite(wave_out, h, sizeof *h);
     snd_next = (snd_next + 1) % SND_NBUF;
     snd_acc_n = 0;
+    if (!snd_running && queued + 1 >= SND_START_BLOCKS) { waveOutRestart(wave_out); snd_running = 1; }
 }
 static void on_pcm(void *ud, const int16_t *frames, int nframes, int channels, int rate) {
     (void)ud;
@@ -73,6 +88,7 @@ static void on_pcm(void *ud, const int16_t *frames, int nframes, int channels, i
         f.wFormatTag = WAVE_FORMAT_PCM; f.nChannels = (WORD)channels; f.nSamplesPerSec = (DWORD)rate;
         f.wBitsPerSample = 16; f.nBlockAlign = (WORD)(2 * channels); f.nAvgBytesPerSec = f.nSamplesPerSec * f.nBlockAlign;
         if (waveOutOpen(&wave_out, WAVE_MAPPER, &f, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) { wave_out = NULL; return; }
+        waveOutPause(wave_out); snd_running = 0;                         /* starts once the cushion is queued */
         snd_rate = rate; snd_ch = channels;
         snd_acc_cap = rate * channels * SND_BLOCK_MS / 1000;
         snd_acc = realloc(snd_acc, (size_t)snd_acc_cap * sizeof(int16_t)); snd_acc_n = 0;
@@ -80,6 +96,7 @@ static void on_pcm(void *ud, const int16_t *frames, int nframes, int channels, i
         snd_next = 0;
     }
     if (muted || !snd_acc) return;
+    snd_last_tick = GetTickCount();
     int n = nframes * channels;
     while (n > 0) {
         int room = snd_acc_cap - snd_acc_n, k = n < room ? n : room;
@@ -194,7 +211,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 'P') { paused = !paused; InvalidateRect(hwnd, NULL, FALSE); return 0; }
         if (wp == 'T') { turbo = !turbo; resync = 1; InvalidateRect(hwnd, NULL, FALSE); return 0; }
         if (wp == VK_F12) { save_screenshot(); return 0; }
-        if (wp == 'M') { muted = !muted; if (muted && wave_out) waveOutReset(wave_out); InvalidateRect(hwnd, NULL, FALSE); return 0; }
+        if (wp == 'M') { muted = !muted; if (muted && wave_out) { waveOutReset(wave_out); waveOutPause(wave_out); snd_running = 0; } InvalidateRect(hwnd, NULL, FALSE); return 0; }
         key_event((int)wp, 1);
         return 0;
     case WM_KEYUP: case WM_SYSKEYUP:
@@ -255,7 +272,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
      * behind (heavy scenes) it catches up gradually instead of rushing. T toggles turbo (unpaced). */
     timeBeginPeriod(1);
     LARGE_INTEGER freq, now, base_t, stat_t; QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&base_t); stat_t = base_t; LARGE_INTEGER paint_t = base_t;
+    QueryPerformanceCounter(&base_t); stat_t = base_t; LARGE_INTEGER paint_t = base_t, nudge_t = base_t;
     uint64_t base_clock = t369_clock(emu), stat_clock = base_clock; double busy = 0;
     MSG m;
     for (;;) {
@@ -267,6 +284,23 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
         if (paused || stop_reason || resync) {
             base_t = now; base_clock = t369_clock(emu); resync = 0;
             if (paused || stop_reason) { Sleep(30); continue; }
+        }
+        if (wave_out && !muted) {
+            DWORD idle_ms = GetTickCount() - snd_last_tick;
+            if (idle_ms > 30 && snd_acc_n) snd_flush();                  /* end of a sound: play the tail */
+            if (idle_ms > 30 && !snd_running && snd_queued()) { waveOutRestart(wave_out); snd_running = 1; }   /* short sounds */
+            /* Let the sound card's clock lead: keep 50-200 ms queued by running the phone up to
+             * 2 ms ahead of / behind the PC clock every 50 ms (at most 4% off real speed) - only
+             * while the device is actually playing (its position moved lately). */
+            MMTIME pos = {0}; pos.wType = TIME_SAMPLES;
+            if (waveOutGetPosition(wave_out, &pos, sizeof pos) == MMSYSERR_NOERROR && pos.u.sample != snd_pos) { snd_pos = pos.u.sample; snd_pos_tick = GetTickCount(); }
+            if (!turbo && snd_running && idle_ms < 200 && GetTickCount() - snd_pos_tick < 200 &&
+                (double)(now.QuadPart - nudge_t.QuadPart) / freq.QuadPart >= 0.05) {
+                int q = snd_queued_ms();
+                if (q < 50) base_t.QuadPart -= freq.QuadPart / 500;
+                else if (q > 200) base_t.QuadPart += freq.QuadPart / 500;
+                nudge_t = now;
+            }
         }
         double real = (double)(now.QuadPart - base_t.QuadPart) / freq.QuadPart;
         uint64_t target = base_clock + (uint64_t)(real * T369_CLOCK_HZ), clk = t369_clock(emu);

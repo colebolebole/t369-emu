@@ -55,23 +55,23 @@ Estimates as of 2026-12-09. "Full" means: the phone boots on an Android device a
 its UI and Java games show on screen, keys work, and the games are playable with sound.
 
 ```
-Overall                     ████████████████░░░░  ~82%
+Overall                     █████████████████░░░  ~87%
 
 Boot to home screen         ████████████████████  100%  animation, logo, home screen, no fatal errors
 Phone's file system         ██████████████████░░   90%  FAT image of the TFS package; writes not saved between runs
 Fake SIM card               ██████████████████░░   90%  home screen, menus; no SIM toolkit, phone book is empty
 UI display (menus, screens) ██████████████████░░   90%  read from the screen buffer; frame interrupts fixed
 Keypad                      ██████████████████░░   90%  whole matrix mapped (Down fixed); End/power key and QWERTY slide missing
-Java games running          █████████████████░░░   85%  Holdem + COLLAPSE! play; with sound Holdem's table freezes; Midnight Pool 2 stays white
+Java games running          ███████████████████░   95%  Holdem (with sound), COLLAPSE! and Midnight Pool 2 run
 Java games on screen        ██████████████████░░   90%  shown from the composited frame buffer
-Speed (real time)           ███████████████████░   95%  paced to real time; ~2x headroom in busy games, 6x overall
-Sound                       ███████████████░░░░░   75%  MIDI, MP3 (slow, gaps), key beeps; stream pause/resume missing
+Speed (real time)           ████████████████████  100%  paced to real time; ~5x headroom in busy games, ~15x overall
+Sound                       ██████████████████░░   90%  MIDI, MP3 ringtones (gap-free), key beeps, game music with pause/resume
 Clock                       ██████████░░░░░░░░░░   50%  clock chip counts; home screen still shows 12:00
 Network (fake GSM)          ░░░░░░░░░░░░░░░░░░░░    0%  stays on "Searching"; not needed for games
-Android app                 ███████████████░░░░░   75%  runs in real time; works on a real phone; landscape and saved files missing
+Android app                 ████████████████░░░░   80%  real time with ~2x less CPU; steadier sound; landscape and saved files missing
 ```
 
-Next milestone: MP3 pacing and stream pause/resume in the audio port (Holdem's table), Midnight Pool 2.
+Next milestone: the home-screen clock, the power/End key, saving the phone's files between runs.
 
 ## Status (2026-12-09)
 **The firmware boots to the T-Mobile home screen with a fake SIM card, and the phone can be
@@ -324,9 +324,43 @@ found with a sampling profiler (symbolised from a linker map):
 - **OS timer** counter (`0x50501000`) counts to 4 x the period the firmware uses (0x1388: 20000
   counts per 4.615 ms tick) instead of 65535.
 
+### Sound and speed (tenth session)
+- **MP3 ringtones play at their real length, without gaps.** The media player decodes ahead of what
+  the audio port says has been played (500 ms + a frame). The port asks the DSP for its clock
+  (command 0x2003 to `0x60100008`, after doorbell bit 4): a 20 ms frame counter at `0x60000900` and
+  the position inside the frame in 1/8 ms (high byte of `0x60000654`). Frozen counters meant
+  "played" barely moved, so the player only refilled after the buffer had run dry; the emulated DSP
+  now answers with its clock.
+- **Music comes back after a pause.** Games pause their music for every key tone; the restart is a
+  DSP manager request (`0x202B9E04`) whose completion callback waits in a 5-slot table at
+  `0x3060D098`, run by the DSP's periodic frame event (bit 10 of `0x50505018` + IRQ 19 ->
+  `0x202BBA68`). The emulated DSP raises that event whenever a callback waits. Holdem with sound now
+  plays hands, and **Midnight Pool 2** starts (Gameloft logo, sound question, title, menu, music).
+- **~2.5x faster** (Holdem session: 12.4 s -> 5 s for 10 G steps; identical screens and sound for the
+  first two steps):
+  - Unicorn kept every RAM store on its slow path: its `notdirty_write` never marks an executable
+    page clean, and any memory hook covering an address (our unmapped-access hook covered all of
+    them) has the same effect. `third_party/unicorn-2.1.4-fast-stores.patch` restores QEMU's rule
+    (a page stays protected only while it holds translated code); `c/build_unicorn.bat` builds a
+    patched ARM-only `unicorn.lib` for Windows (used by `build.bat`/`build_gui.bat` when present) and
+    `android/build_native.bat` applies the patch too. The unmapped hook now covers only unmapped ranges.
+  - memset's inner loop (`0x20868B8C`, ~17% of all instructions in a game) and a 16-bit picture copy
+    (`0x202B92E2`) run natively; the drivers' busy-wait delay (`0x20187F2A`) is skipped like the idle
+    loop; timer reads no longer throw away the cached interrupt line.
+- **Crash fix**: first touches of unmapped pages were mapped from inside Unicorn's load/store helper,
+  which then used a freed TLB table (a random host access violation, seen once timing changed). The
+  hook now only records the address; `t369_run` maps the page between runs and retries.
+- **Smoother sound** in the window and on Android: 20 ms blocks with an 80 ms cushion before a sound
+  starts, at most 300 ms queued, and the emulator's pacing follows the sound device's clock (up to
+  4% faster/slower) so they never drift apart; Android no longer loses samples when the AudioTrack is full.
+- Tools: `--trace-mem-reg 13` records a backtrace (code addresses on the stack) for each traced call,
+  `--trace-mem-reg R+OFF` records memory at a register plus an offset, `--watch` honours
+  `--trace-from`, the fw-log shows DSP stream state changes, `ringtone_keys.txt` opens the ringtone
+  preview.
+
 ### Next
-MP3 pacing, stream pause/resume in the audio port, Midnight Pool 2, the power/End key, QWERTY
-keyboard and a fake network. Speed headroom for Android: rebuild Unicorn with the store-path fix.
+The home-screen clock, the power/End key, saving the phone's files between runs, QWERTY keyboard
+and a fake network.
 
 ## Hardware worked out so far
 | Address | What |
@@ -366,12 +400,14 @@ handler, context; the context's second word is the device base address).
 
 ## C core (`c/`) — use this for long runs
 `c/t369.c` + `c/t369.h` are a C port of `emu.py`'s core: same device models, same report. They're
-far faster than Python (a 7 G-step session in ~9 s with the default fast mode: idle skipping, native loops)
+far faster than Python (a 7 G-step session in ~4 s with the default fast mode and the patched Unicorn: idle skipping, native loops)
 and are written to be embedded in the Android app later (no globals, no console I/O in the core).
 It reproduces the Python runs exactly (same interrupts, errors, I2C traffic and final state).
 
 Build: `c\build.bat` (MSVC Build Tools 2026, links Unicorn 2.1.4 statically from
-`third_party/unicorn`, so `t369emu.exe` needs no DLL). Run it with the real `C:\Windows\System32\cmd.exe`
+`third_party/unicorn`, so `t369emu.exe` needs no DLL). For ~2x speed, first run `c\build_unicorn.bat`
+once: it builds a patched ARM-only Unicorn from the release source in `third_party/unicorn-src-dl`
+into `third_party/unicorn-build-win`, which `build.bat` and `build_gui.bat` then use. Run it with the real `C:\Windows\System32\cmd.exe`
 (on this PC a bare `cmd` resolves to an msys2 script) from a path without spaces (`subst M: ...`).
 
 Build the file system image once (it's served as drive `/a/`; found automatically at `disk/tfs_a.img`):

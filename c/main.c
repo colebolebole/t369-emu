@@ -1,4 +1,4 @@
-/* t369emu: command-line front end for the T369 emulator core.
+﻿/* t369emu: command-line front end for the T369 emulator core.
  *
  * usage: t369emu [options]
  *   --fw DIR              firmware folder (default ..\..\downloads\t369fw\T369UVJK3 relative to the exe)
@@ -15,7 +15,7 @@
  *   --regs-from LO:HI     list registers first touched by code in that address range; repeatable
  *   --disk FILE           FAT image served as drive /a/ (default ../disk/tfs_a.img if present)
  *   --no-disk             no file system image (drive /a/ stays unmounted)
- *   --watch ADDR:LEN      log CPU writes to a memory range (pc, value)
+ *   --watch ADDR:LEN      log CPU writes to a memory range (pc, value); from --trace-from on
  *   --shot FILE           save the emulated screen as a BMP at the end of the run
  *   --shot-every N        also save PREFIX_<steps>.bmp every N steps when the screen changed
  *   --shot-prefix P       file prefix for --shot-every (default \"shot\")
@@ -32,7 +32,9 @@
  *   --skip FN             make firmware function FN return immediately (r0 = 0); repeatable
  *   --trace-mem N         also record N bytes (<= 64) at r3 for each traced call (e.g. a message)
  *   --profile-from N      count executed blocks per 64 KB region from emulated clock N
- *   --trace-mem-reg R     register whose target --trace-mem records (0-3, default 3)
+ *   --trace-mem-reg R     register whose target --trace-mem records (0-12, default 3), optionally +OFF (hex);
+                           13 = backtrace
+                           (code addresses found on the stack at each traced call)
  *   --trace-from N        record traced calls only from emulated clock N on (clock ~ half the steps)
  *   --trace-min-r1 HEX    only record traced calls whose r1 >= HEX (e.g. large memset sizes)
  *   --tasks               list RTOS tasks with the code addresses found on their stacks
@@ -163,7 +165,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--faults")) all_faults = 1;
         else if (!strcmp(a, "--tasks")) show_tasks = 1;
         else if (!strcmp(a, "--trace-mem") && i + 1 < argc) trace_mem = (unsigned)strtoul(argv[++i], NULL, 0);
-        else if (!strcmp(a, "--trace-mem-reg") && i + 1 < argc) trace_reg = atoi(argv[++i]);
+        else if (!strcmp(a, "--trace-mem-reg") && i + 1 < argc) { unsigned r = 3, off = 0; sscanf(argv[++i], "%u+%x", &r, &off); trace_reg = (int)(r | off << 8); }
         else if (!strcmp(a, "--profile-from") && i + 1 < argc) { prof_from = parse_count(argv[++i]); prof = 1; }
         else if (!strcmp(a, "--trace-from") && i + 1 < argc) trace_from = parse_count(argv[++i]);
         else if (!strcmp(a, "--trace-min-r1") && i + 1 < argc) trace_min = (unsigned)strtoul(argv[++i], NULL, 16);

@@ -101,7 +101,7 @@ void t369_trace_function(t369 *e, uint32_t fn);
 void t369_trace_filter(t369 *e, uint32_t match);    /* record only calls whose r0/r1 low byte == match */
 void t369_trace_min_r1(t369 *e, uint32_t min);
 void t369_trace_from(t369 *e, uint64_t clock);
-void t369_trace_mem(t369 *e, uint32_t n, int reg); /* also record n bytes (<= 64) at r<reg> (0-3) */    /* record only calls at emulated clock >= this */      /* record only calls with r1 >= min (e.g. sizes) */
+void t369_trace_mem(t369 *e, uint32_t n, int reg); /* also record n bytes (<= 64) at r(reg & 0xFF) (0-12) + (reg >> 8); reg 13 = backtrace (code addresses on the stack) */    /* record only calls at emulated clock >= this */      /* record only calls with r1 >= min (e.g. sizes) */
 void t369_print_traces(t369 *e, void *f, uint32_t match, bool filter);
 /* Logs CPU writes to [lo, hi) with pc and value (diagnostics). */
 void t369_watch_writes(t369 *e, uint32_t lo, uint32_t hi);

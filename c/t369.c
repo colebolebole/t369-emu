@@ -107,7 +107,7 @@ struct t369 {
     uint8_t nbuf_main[0x1400], nbuf_spare[0xA0]; /* BootRAM + DataRAM0/1, and their spare areas */
     uint16_t nreg[0x1000];                       /* registers 0xF000-0xFFFF (word addresses) */
     uint64_t nand_cmds[256];
-    bool trace_filter; uint32_t trace_match; uint32_t trace_min_r1; uint64_t trace_from; uint32_t trace_mem; int trace_mem_reg;
+    bool trace_filter; uint32_t trace_match; uint32_t trace_min_r1; uint64_t trace_from; uint32_t trace_mem; int trace_mem_reg; uint32_t trace_mem_off;
     bool kp_event;         /* keypad: new scan result not yet read (0x50507008 bit 0 reads 0) */
     uint8_t keys[8];       /* keypad matrix: keys[row] = pressed-column bitmask (0x50308040 + 4*row) */
     uint32_t gpio_in;      /* GPIO input levels (0x50303070); bit 5 = microSD card-detect, low = card in */
@@ -148,15 +148,17 @@ struct t369 {
     double rs_phase; int16_t rs_prev[2]; bool rs_have;   /* resampler state (audio_emit) */
     uint64_t tone_next, tone_due; int tone_phase; uint32_t tone_ms, tone_n; double tone_t; uint16_t tone_seg[4];  /* tone_tick */
     bool audio_out, aud_active, aud_armed; uint32_t dsp_irq, dsp_st, aud_target;
-    uint64_t aud_next, aud_due, aud_periods, aud_frames, aud_underruns, aud_wait_since, aud_refires;
-    uint32_t aud_pos, aud_ring, aud_size, aud_period, aud_rate, aud_ch;
+    uint64_t aud_next, aud_due, aud_periods, aud_frames, aud_underruns, aud_wait_since, aud_refires, dsp_frame_events;
+    uint32_t aud_pos, aud_ring, aud_size, aud_period, aud_rate, aud_ch; uint16_t aud_last_st;
     t369_pcm_fn pcm_fn; void *pcm_ud;
     uint64_t clock_limit;            /* fast mode: stop the current run slice at this clock */
     bool fast, count_blocks, idle_skip, hle_hooked;
     bool irq_valid, irq_cached;        /* irq_line() cache: interrupt state only changes on device access or raise */
     periph_page *page_cache[256];     /* find_page cache */
     uint64_t idle_skips, idle_clock;     /* idle fast-forwards and the clock they skipped */
+    uint64_t delay_skips, delay_clock;   /* busy-wait delays skipped (on_delay_loop) */
     uint64_t hle_loops;                 /* firmware inner loops run natively */
+    bool map_wanted; uint32_t map_addr; /* unmapped address to map before resuming (on_unmapped) */
     uint32_t dsp_slot0;              /* timer-tick handler saved across the DSP boot tail */
 };
 
@@ -429,6 +431,22 @@ static void dev_write(t369 *e, uint32_t a, uint32_t v) {
     if (a == INTC + 0x08) { if ((v & 0x80) && e->n_in_service) e->n_in_service--; return; }
     if (a == 0x5050501C) { e->dsp_irq &= v; return; }                     /* write 0 to clear */
     if (a == 0x50505018) { e->dsp_st &= v; return; }
+    /* DSP time report (command 0x2003, sent by the audio port's position query 0x206995B4 after
+     * doorbell bit 4): the DSP answers with its 20 ms frame counter (u16 at 0x60000900) and the
+     * position inside the frame in 1/8 ms (high byte of 0x60000654). The port turns the difference
+     * between two reports into "milliseconds played" (0x2069973C), which the MP3 player uses to
+     * decide how far ahead to decode. With frozen counters the played time hardly moved, so the
+     * player only refilled after the buffer ran dry: ringtones played ~25% long, full of gaps. */
+    if (a == 0x60100008 && v == 0x2003) {
+        uint64_t t8 = (uint64_t)((double)e->clock * 8000.0 / T369_CLOCK_HZ);      /* 1/8 ms */
+        uint16_t frame = (uint16_t)(t8 / 160), sub = 0;
+        uc_mem_read(e->uc, 0x60000654, &sub, 2);
+        sub = (uint16_t)((sub & 0xFF) | (uint16_t)(t8 % 160) << 8);
+        uc_mem_write(e->uc, 0x60000900, &frame, 2);
+        uc_mem_write(e->uc, 0x60000654, &sub, 2);
+        set_stored(e, a, v);
+        return;
+    }
     /* ARM-to-DSP doorbells: the emulated DSP takes each request at once (reads back 0). Bit 10 of
      * 0x50505000 = "audio buffer queued": interrupt when the ring position reaches [0x60000838]. */
     if (a == 0x50505000 || a == 0x5050500C) {
@@ -582,7 +600,10 @@ static uint64_t mmio_read(uc_engine *uc, uint64_t offset, unsigned size, void *u
     (void)uc;
     periph_page *p = ud;
     t369 *e = p->emu;
-    e->irq_valid = false;
+    /* Only reads of the interrupt controller (vector read = acknowledge) and of the I2C data
+     * registers (receive FIFO pops) change interrupt state; the rest (13 M timer counter reads in
+     * a game session) need not throw away the cached interrupt line. */
+    if (p->base == INTC || p->base == e->i2c[0].base || p->base == e->i2c[1].base) e->irq_valid = false;
     uint32_t off = (uint32_t)offset, a = p->base + off;
     uint32_t v = (a >= NAND_BASE && a < NAND_END) ? nand_read(e, a - NAND_BASE, size) : dev_read(e, a, stored(e, a));
     note(e, p, off, 'r', size, v);
@@ -871,7 +892,7 @@ static watch_rec g_watch[2048]; static size_t g_nwatch;
 static void on_watch(uc_engine *uc, uc_mem_type type, uint64_t addr, int size, int64_t value, void *ud) {
     (void)uc; (void)type;
     t369 *e = ud;
-    if (g_nwatch >= sizeof g_watch / sizeof g_watch[0]) return;
+    if (g_nwatch >= sizeof g_watch / sizeof g_watch[0] || e->clock < e->trace_from) return;   /* --trace-from applies too */
     watch_rec *w = &g_watch[g_nwatch++];
     w->clock = e->clock; w->pc = rreg(e, UC_ARM_REG_PC); w->addr = (uint32_t)addr; w->val = (uint32_t)value; w->size = size;
 }
@@ -1130,6 +1151,9 @@ static void audio_tick(t369 *e) {
     uint16_t st = 0; uint32_t cfg = 0;
     uc_mem_read(e->uc, AUD_STATE, &st, 2);
     uc_mem_read(e->uc, AUD_STATE + 0x14, &cfg, 4);
+    if (st != e->aud_last_st && e->fwlog)
+        fprintf(e->fwlog, "%12llu DSP audio state %u -> %u (pos %x target %x)%c", (unsigned long long)e->clock, e->aud_last_st, st, e->aud_pos, e->aud_target, 10);
+    e->aud_last_st = st;
     if (st != 4 || !cfg) { e->aud_active = false; e->aud_armed = false; e->aud_wait_since = 0; e->aud_next = e->clock + AUD_POLL; return; }
     uint64_t step_clock = (uint64_t)(AUD_STEP_MS * CLOCK_PER_MS);
     if (!e->aud_active) {
@@ -1292,13 +1316,26 @@ static void on_fatal(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
 }
 
 /* ------------------------------------------ memory, blocks -------------------------------- */
+/* First touch of an unmapped address: a device page (MMIO) or a 64 KB block of plain RAM gets
+ * mapped. Never from inside this hook: mapping flushes and reallocates Unicorn's TLB while the
+ * load/store helper that called us still holds a pointer into the old table, which crashed the
+ * emulator at random (a host access violation in load_helper). The hook only notes the address and
+ * declines; Unicorn then stops at the faulting instruction, and t369_run maps the page and resumes
+ * there (map_pending). */
 static bool on_unmapped(uc_engine *uc, uc_mem_type t, uint64_t addr, int size, int64_t v, void *ud) {
-    (void)t; (void)size; (void)v;
+    (void)uc; (void)t; (void)size; (void)v;
     t369 *e = ud;
-    uint32_t a = (uint32_t)addr;
+    if (e->map_wanted) return false;                       /* a second miss in the same access */
+    e->map_wanted = true;
+    e->map_addr = (uint32_t)addr;
+    return false;
+}
+static bool map_pending(t369 *e) {
+    uint32_t a = e->map_addr;
+    e->map_wanted = false;
     if (is_mmio(a)) return map_mmio_page(e, a) != NULL;
     uint32_t base = a & ~0xFFFFu;
-    if (uc_mem_map(uc, base, 0x10000, UC_PROT_ALL) != UC_ERR_OK) return false;
+    if (uc_mem_map(e->uc, base, 0x10000, UC_PROT_ALL) != UC_ERR_OK) return false;
     if (e->nram < 512) e->ram_pages[e->nram++] = base;
     return true;
 }
@@ -1374,24 +1411,109 @@ static void on_loop_fill(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) 
     e->hle_loops++;
     wreg(e, UC_ARM_REG_PC, LOOP_FILL_END);
 }
+/* memset's inner loop (0x20868B8C: subs r1,#32; loop: stmhs r0!,{r2,r3,r12,lr} x2; subshs r1,#32;
+ * bhs loop) was the hottest code on the phone: ~17% of all instructions in a game. Run natively
+ * for RAM destinations; exits at 0x20868BA0 with r1 = n % 32 - 32 and the flags of that subs. */
+enum { LOOP_MEMSET = 0x20868B8C, LOOP_MEMSET_END = 0x20868BA0 };
+static void on_loop_memset(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)uc; (void)addr; (void)size;
+    t369 *e = ud;
+    uint32_t r0 = rreg(e, UC_ARM_REG_R0), n = rreg(e, UC_ARM_REG_R1);
+    if ((r0 & 3) || n < 32 || n > RAM_SIZE) return;
+    uint32_t k = n / 32;
+    uint8_t *dst = ram_ptr(e, r0, k * 32);
+    if (!dst) return;
+    uint32_t pat[8];
+    pat[0] = pat[4] = rreg(e, UC_ARM_REG_R2); pat[1] = pat[5] = rreg(e, UC_ARM_REG_R3);
+    pat[2] = pat[6] = rreg(e, UC_ARM_REG_R12); pat[3] = pat[7] = rreg(e, UC_ARM_REG_LR);
+    if (pat[0] == pat[1] && pat[0] == pat[2] && pat[0] == pat[3] && (pat[0] & 0xFF) * 0x01010101u == pat[0])
+        memset(dst, (int)(pat[0] & 0xFF), (size_t)k * 32);
+    else
+        for (uint32_t i = 0; i < k; i++) memcpy(dst + (size_t)i * 32, pat, 32);
+    wreg(e, UC_ARM_REG_R0, r0 + k * 32);
+    wreg(e, UC_ARM_REG_R1, (n % 32) - 32);
+    wreg(e, UC_ARM_REG_CPSR, (rreg(e, UC_ARM_REG_CPSR) & 0x0FFFFFFFu) | 0x80000000u);   /* N: negative, no carry */
+    e->clock += (uint64_t)k * 4;
+    e->hle_loops++;
+    wreg(e, UC_ARM_REG_PC, LOOP_MEMSET_END);
+}
+/* A 16-bit copy loop (0x202B92DA, Thumb: lsls r3,r0,#1; ldrh r7,[r4,r3]; strh r7,[r2,r3]; adds r0,#1;
+ * cmp r5,r0; bhi) copying rows of a picture: 50 M passes in a game session. Hooked on its compare. */
+enum { LOOP_COPY16 = 0x202B92E2, LOOP_COPY16_END = 0x202B92E6 };
+static void on_loop_copy16(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)uc; (void)addr; (void)size;
+    t369 *e = ud;
+    uint32_t r0 = rreg(e, UC_ARM_REG_R0), r5 = rreg(e, UC_ARM_REG_R5), r2 = rreg(e, UC_ARM_REG_R2), r4 = rreg(e, UC_ARM_REG_R4);
+    if (r5 <= r0 || r5 - r0 < 2 || r5 - r0 > 0x100000 || (r2 & 1) || (r4 & 1)) return;
+    uint32_t n = r5 - r0;
+    uint8_t *src = ram_ptr(e, r4 + 2 * r0, n * 2), *dst = ram_ptr(e, r2 + 2 * r0, n * 2);
+    if (!src || !dst) return;
+    uint16_t v = 0;
+    for (uint32_t i = 0; i < n; i++) { memcpy(&v, src + 2 * i, 2); memcpy(dst + 2 * i, &v, 2); }
+    wreg(e, UC_ARM_REG_R0, r5); wreg(e, UC_ARM_REG_R3, (r5 - 1) * 2); wreg(e, UC_ARM_REG_R7, v);
+    set_cmp_flags(e, r5, r5);
+    e->clock += (uint64_t)n * 3;
+    e->hle_loops++;
+    wreg(e, UC_ARM_REG_PC, LOOP_COPY16_END | 1);
+}
 /* ---- idle skipping. The idle task (lowest priority) loops at 0x200A0BC8: watchdog kick, then the
  * sleep routine 0x2024D7C0, which on the phone stops the CPU until the next interrupt. It only runs
  * when every other task is blocked, so nothing can happen before the next interrupt source fires:
  * the clock jumps straight to the next scheduled event (timer wrap, display/DMA completion, audio
  * step) instead of spinning through millions of idle instructions. */
 enum { IDLE_LOOP = 0x200A0BC8 };
-static void idle_skip(t369 *e) {
-    if (enabled_lines(e)) return;                         /* an interrupt is already waiting */
+static uint64_t next_event_clock(t369 *e) {
     uint64_t next = ((e->clock >> 18) + 1) << 18;          /* next timer wrap (IRQ 20) */
     if (e->dma_due && e->dma_due < next) next = e->dma_due;
     if (e->de_due && e->de_due < next) next = e->de_due;
     if (e->audio_out && e->aud_next < next) next = e->aud_next;
     if (e->audio_out && e->tone_next < next) next = e->tone_next;
     if (e->clock_limit && e->clock_limit < next) next = e->clock_limit;
+    return next;
+}
+static void idle_skip(t369 *e) {
+    if (enabled_lines(e)) return;                         /* an interrupt is already waiting */
+    uint64_t next = next_event_clock(e);
     if (next <= e->clock + 1) return;
     e->idle_clock += next - 1 - e->clock;
     e->idle_skips++;
     e->clock = next - 1;                                   /* the block's own +1 lands on the event */
+}
+/* ---- busy-wait skipping. The firmware's short delays (0x20187F2A, called all the time by drivers)
+ * spin on the OS timer counter until (count >> 2) reaches r1: one 4-instruction block and a device
+ * read per pass, ~13 M passes in a minute of phone time. Nothing else can happen during the wait, so
+ * on entering the loop the clock jumps to the moment the counter gets there (or to the next
+ * scheduled event, if that comes first; the loop then simply continues). */
+enum { DELAY_LOOP = 0x20187F2A };
+static void on_delay_loop(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)uc; (void)addr; (void)size;
+    t369 *e = ud;
+    if (!e->idle_skip || rreg(e, UC_ARM_REG_R4) != 0x50501000) return;
+    uint64_t counts = (uint64_t)(v_period(e) ? v_period(e) : TIMER_PERIOD) * 4u;   /* per 2^18 clock */
+    uint64_t need = (((uint64_t)rreg(e, UC_ARM_REG_R1) * 4u << 18) + counts - 1) / counts;
+    if (need > 0x3FFFF) return;                            /* not before the wrap: let it spin */
+    uint64_t target = (e->clock & ~0x3FFFFull) + need, next = next_event_clock(e);
+    if (next - 1 < target) target = next - 1;
+    if (target <= e->clock) return;
+    e->delay_clock += target - e->clock;
+    e->delay_skips++;
+    e->clock = target;
+}
+/* ---- DSP frame event. DSP manager requests (0x202B9E04; e.g. "stream restarted" after a pause, from
+ * 0x206999D0) are completed by one-shot callbacks queued in a 5-entry table at 0x3060D098, which the
+ * handler of the DSP's periodic frame event (bit 10 of 0x50505018 + IRQ 19 -> 0x202BBA68) runs and
+ * clears. The emulated DSP raises that event on the next OS tick whenever a callback is waiting.
+ * Without it a game that paused its music (e.g. for a key tone) never got it back: the audio port
+ * stayed in "resuming" and the game froze waiting for its sound. */
+enum { DSP_EVENT_CBS = 0x3060D098 };
+static void dsp_frame_event(t369 *e) {
+    uint32_t cb[5] = {0};
+    if (e->dsp_st & 0x400) return;                         /* already raised, not yet handled */
+    uc_mem_read(e->uc, DSP_EVENT_CBS, cb, sizeof cb);
+    if (!(cb[0] | cb[1] | cb[2] | cb[3] | cb[4])) return;
+    e->dsp_st |= 0x400;
+    e->dsp_frame_events++;
+    t369_raise_irq(e, 19);
 }
 static void on_block(uc_engine *uc, uint64_t addr64, uint32_t size, void *ud) {
     t369 *e = ud;
@@ -1422,6 +1544,7 @@ static void on_block(uc_engine *uc, uint64_t addr64, uint32_t size, void *ud) {
     if (wraps != e->timer_wraps) {
         e->timer_wraps = wraps;
         if (stored(e, 0x50501008) & 0x20) t369_raise_irq(e, 20);
+        if (e->audio_out) dsp_frame_event(e);
     }
     if (!e->irq_valid) { e->irq_cached = irq_line(e); e->irq_valid = true; }
     if (e->irq_cached && !(rreg(e, UC_ARM_REG_CPSR) & 0x80)) { uc_emu_stop(uc); e->irq_wanted = true; }
@@ -1485,7 +1608,16 @@ t369 *t369_create(const char *fw_dir, const char **err) {
     e->ram_pages[e->nram++] = 0x60000000;
 
     uc_hook h;
-    uc_hook_add(e->uc, &h, UC_HOOK_MEM_UNMAPPED, on_unmapped, e, 1, 0);
+    /* Unmapped accesses (lazily mapped device pages) are hooked only outside the regions that are
+     * always mapped: Unicorn keeps every page covered by any memory hook - unmapped ones included -
+     * on its slow store path, so a hook over the whole address space made every RAM and stack
+     * store slow. DTCM (0x50700000, 32 KB; mapped by map_tcm before use) is left out too. */
+    static const uint32_t unmapped_ranges[][2] = {
+        {FLASH_SIZE, FLASH_BASE - 1}, {FLASH_BASE + FLASH_SIZE, RAM_BASE - 1},
+        {RAM_BASE + RAM_SIZE, 0x506FFFFFu}, {0x50708000u, 0x5FFFFFFFu}, {0x60010000u, 0xFFFFFFFFu},
+    };
+    for (size_t i = 0; i < sizeof unmapped_ranges / sizeof unmapped_ranges[0]; i++)
+        uc_hook_add(e->uc, &h, UC_HOOK_MEM_UNMAPPED, on_unmapped, e, unmapped_ranges[i][0], unmapped_ranges[i][1]);
     uc_hook_add(e->uc, &h, UC_HOOK_BLOCK, on_block, e, 1, 0);
     uc_hook_add(e->uc, &h, UC_HOOK_INTR, on_intr, e, 1, 0);
     uc_hook_add(e->uc, &h, UC_HOOK_MEM_WRITE_PROT, nor_on_write_prot, e, FLASH_BASE, FLASH_BASE + FLASH_SIZE - 1);
@@ -1533,19 +1665,25 @@ const char *t369_run(t369 *e, uint64_t steps) {
         uint32_t pc = pc_of(e);
         if (rreg(e, UC_ARM_REG_CPSR) & 0x20) pc |= 1;
         uc_err err;
+        uint64_t c0 = e->clock;
         if (e->fast) {
             /* Unicorn's instruction count limit instruments every instruction; instead the slice
              * ends on the emulated clock (block hook). One step ~ 7/16 clock, as measured with
              * counted slices, so step-based schedules (key presses) keep their timing. */
-            uint64_t c0 = e->clock;
             e->clock_limit = c0 + (n * 7 + 15) / 16;
             err = uc_emu_start(e->uc, pc, 0xFFFFFFFFu, 0, 0);
             e->clock_limit = 0;
             uint64_t used = (e->clock - c0) * 16 / 7;
-            if (!e->irq_wanted && !e->stop_reason) used = n;
+            if (!e->irq_wanted && !e->stop_reason && err == UC_ERR_OK) used = n;
             n = used < n ? used : n;
             if (!n) n = 1;
         } else err = uc_emu_start(e->uc, pc, 0xFFFFFFFFu, 0, n);
+        if (e->map_wanted && (err == UC_ERR_READ_UNMAPPED || err == UC_ERR_WRITE_UNMAPPED || err == UC_ERR_FETCH_UNMAPPED)) {
+            /* first touch of an unmapped page (on_unmapped): map it, then retry the instruction */
+            if (!e->fast) { uint64_t used = (e->clock - c0) * 16 / 7; n = used < n ? used : n; }
+            if (map_pending(e)) { e->steps_done += n; continue; }
+        }
+        e->map_wanted = false;
         if (err != UC_ERR_OK) {
             snprintf(e->stop_buf, sizeof e->stop_buf, "%s at pc=%08x", uc_strerror(err), pc_of(e));
             e->stop_reason = e->stop_buf;
@@ -1576,6 +1714,9 @@ void t369_set_fast(t369 *e, bool on) {
         uc_hook h;
         uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_loop_copy, e, LOOP_COPY, LOOP_COPY);
         uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_loop_fill, e, LOOP_FILL, LOOP_FILL);
+        uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_delay_loop, e, DELAY_LOOP, DELAY_LOOP);
+        uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_loop_memset, e, LOOP_MEMSET, LOOP_MEMSET);
+        uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_loop_copy16, e, LOOP_COPY16, LOOP_COPY16);
         e->hle_hooked = true;
     }
 }
@@ -1632,10 +1773,13 @@ void t369_report(t369 *e, void *fp) {
     if (e->hle_loops) fprintf(f, "== native loops: %llu%c", (unsigned long long)e->hle_loops, 10);
     if (e->idle_skips) fprintf(f, "== idle: skipped %llu times, %.1f%% of emulated time (%.1f s)%c", (unsigned long long)e->idle_skips,
                                e->clock ? 100.0 * (double)e->idle_clock / (double)e->clock : 0.0, (double)e->idle_clock / 262144.0 * 0.004615, 10);
+    if (e->delay_skips) fprintf(f, "== busy-wait delays: skipped %llu times, %.1f%% of emulated time%c", (unsigned long long)e->delay_skips,
+                                e->clock ? 100.0 * (double)e->delay_clock / (double)e->clock : 0.0, 10);
     if (e->audio_out) fprintf(f, "== DSP audio: %s, %s, pos %x target %x, ring %08x size %x, %llu waits, %llu repeated interrupts%c",
                               e->aud_active ? "streaming" : "idle", e->aud_armed ? "armed" : "not armed", e->aud_pos,
                               e->aud_target, e->aud_ring, e->aud_size, (unsigned long long)e->aud_underruns,
                               (unsigned long long)e->aud_refires, 10);
+    if (e->audio_out && e->dsp_frame_events) fprintf(f, "== DSP frame events (manager callbacks): %llu%c", (unsigned long long)e->dsp_frame_events, 10);
     if (e->audio_out) fprintf(f, "   IRQ 19: pending %d, enabled %d, in service %d (top %d), CPSR %08x%c", (int)(e->pending >> 19 & 1),
                               (int)(~stored(e, INTC + 0x10) >> 19 & 1), e->n_in_service,
                               e->n_in_service ? e->in_service[e->n_in_service - 1] : -1, rreg(e, UC_ARM_REG_CPSR), 10);
@@ -1675,6 +1819,8 @@ void t369_report(t369 *e, void *fp) {
     for (int i = 0; i < e->npages; i++) fprintf(f, " %08x", bases[i]);
     fprintf(f, "\n== extra RAM pages auto-mapped:");
     for (int i = 0; i < e->nram; i++) fprintf(f, " %08x", e->ram_pages[i]);
+    fprintf(f, "\n== TCM pages mapped:");
+    for (int i = 0; i < e->ntcm; i++) fprintf(f, " %08x", e->tcm_pages[i]);
     fprintf(f, "\n\n== registers, most used (top 40):\n");
     typedef struct { uint32_t addr, n, pc; char kind; } regstat;
     regstat rtop[40] = {{0}};
@@ -1761,7 +1907,13 @@ static void trace_entry(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
     r->r0 = rreg(e, UC_ARM_REG_R0); r->r1 = rreg(e, UC_ARM_REG_R1);
     r->r2 = rreg(e, UC_ARM_REG_R2); r->r3 = rreg(e, UC_ARM_REG_R3);
     r->lr = rreg(e, UC_ARM_REG_LR) & ~1u;
-    if (e->trace_mem) uc_mem_read(uc, e->trace_mem_reg == 0 ? r->r0 : e->trace_mem_reg == 1 ? r->r1 : e->trace_mem_reg == 2 ? r->r2 : r->r3, r->mem, e->trace_mem);
+    if (e->trace_mem && e->trace_mem_reg == 13) {        /* backtrace: code addresses found on the stack */
+        uint32_t st[256] = {0}, *bt = (uint32_t *)r->mem; int nb = 0;
+        uc_mem_read(uc, rreg(e, UC_ARM_REG_SP), st, sizeof st);
+        memset(r->mem, 0, sizeof r->mem);
+        for (int i = 0; i < 256 && nb < 16; i++)
+            if (st[i] >= FLASH_BASE + MAIN_OFFSET && st[i] < FLASH_BASE + MAIN_OFFSET + e->main_len) bt[nb++] = st[i];
+    } else if (e->trace_mem) uc_mem_read(uc, rreg(e, UC_ARM_REG_R0 + e->trace_mem_reg) + e->trace_mem_off, r->mem, e->trace_mem);
     static uint32_t ret_sites[1024]; static size_t nret;      /* one return hook per call site */
     for (size_t i = 0; i < nret; i++) if (ret_sites[i] == r->lr) return;
     if (nret < 1024) {
@@ -1773,7 +1925,7 @@ static void trace_entry(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
 void t369_trace_filter(t369 *e, uint32_t match) { e->trace_filter = true; e->trace_match = match; }
 void t369_trace_min_r1(t369 *e, uint32_t min) { e->trace_min_r1 = min; }
 void t369_trace_from(t369 *e, uint64_t clock) { e->trace_from = clock; }
-void t369_trace_mem(t369 *e, uint32_t n, int reg) { e->trace_mem = n > 64 ? 64 : n; e->trace_mem_reg = reg; }
+void t369_trace_mem(t369 *e, uint32_t n, int reg) { e->trace_mem = n > 64 ? 64 : n; e->trace_mem_reg = reg & 0xFF; e->trace_mem_off = (uint32_t)reg >> 8; }
 void t369_trace_function(t369 *e, uint32_t fn) {
     trace_ctx *c = malloc(sizeof *c);
     if (!c) return;
@@ -1811,8 +1963,12 @@ void t369_print_traces(t369 *e, void *fp, uint32_t only_r0_low8, bool filter) {
         fprintf(f, "  %10llu %08x(r0=%08x r1=%08x r2=%08x r3=%08x) from %08x -> %s%08x\n",
                 (unsigned long long)r->clock, r->fn, r->r0, r->r1, r->r2, r->r3, r->lr,
                 r->returned ? "" : "(no return yet) ", r->returned ? r->ret : 0);
-        if (e->trace_mem) {
-            fprintf(f, "             [r%d]", e->trace_mem_reg);
+        if (e->trace_mem && e->trace_mem_reg == 13) {
+            fprintf(f, "             stack:");
+            for (int k = 0; k < 16 && ((uint32_t *)r->mem)[k]; k++) fprintf(f, " %08x", ((uint32_t *)r->mem)[k]);
+            fputc(10, f);
+        } else if (e->trace_mem) {
+            fprintf(f, "             [r%d+%x]", e->trace_mem_reg, e->trace_mem_off);
             for (uint32_t k = 0; k < e->trace_mem; k++) fprintf(f, " %02x", r->mem[k]);
             fputc(10, f);
         }

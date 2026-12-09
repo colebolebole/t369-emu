@@ -75,11 +75,22 @@ final class Emulator implements Runnable {
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
                 .setAudioFormat(new AudioFormat.Builder().setSampleRate(Native.AUDIO_RATE)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                .setBufferSizeInBytes(Math.max(minBuf * 2, Native.AUDIO_RATE * 4 / 5))   // >= 200 ms
+                .setBufferSizeInBytes(Math.max(minBuf * 2, Native.AUDIO_RATE * 4 * 2 / 5))   // >= 400 ms
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build();
+        int trackFrames = audio.getBufferSizeInFrames();
+        // Sound path: native ring -> pending (Java) -> AudioTrack, writing only what fits so nothing
+        // is lost. A sound that starts from silence gets START_MS of silence in front, a cushion so
+        // thread scheduling jitter doesn't cut holes in it (a streaming AudioTrack that ran dry
+        // resumes by itself when data comes); above MAX_MS queued the oldest samples are dropped to
+        // keep the delay short. The queue depth also nudges the emulator's pacing (below), so the
+        // audio clock leads and the two never drift apart.
+        final int START_FRAMES = Native.AUDIO_RATE * 80 / 1000, MAX_FRAMES = Native.AUDIO_RATE * 300 / 1000;
+        short[] pending = new short[Native.AUDIO_RATE * 2];       // 1 s of stereo samples
+        short[] silence = new short[START_FRAMES * 2];
+        int pendingN = 0;
+        long framesWritten = 0, lastSoundT = 0, nudgeT = 0, lastHead = 0, headMovedT = 0;
         audio.play();
-        short[] pcm = new short[Native.AUDIO_RATE];
         ByteBuffer frame = ByteBuffer.allocateDirect(Native.SCREEN_W * Native.SCREEN_H * 2).order(ByteOrder.LITTLE_ENDIAN);
 
         long baseT = System.nanoTime(), baseClock = Native.clock(h);
@@ -115,9 +126,45 @@ final class Emulator implements Runnable {
                 SystemClock.sleep(2);
             }
 
-            int n;
-            while ((n = Native.readAudio(h, pcm)) > 0)
-                if (!muted && !turbo) audio.write(pcm, 0, n, AudioTrack.WRITE_NON_BLOCKING);
+            // sound: collect, then write what the track has room for
+            int got = Native.readAudio(h, pending, pendingN);
+            if (muted || turbo) { pendingN = 0; got = 0; }
+            else pendingN += got;
+            if (got > 0) lastSoundT = now;
+            long head = audio.getPlaybackHeadPosition() & 0xFFFFFFFFL;
+            if (head != lastHead) { lastHead = head; headMovedT = now; }
+            long queued = framesWritten - head;
+            if (queued < 0) queued = 0;
+            if (queued == 0 && got > 0 && pendingN == got) {                    // sound starts from silence
+                int s = audio.write(silence, 0, silence.length, AudioTrack.WRITE_NON_BLOCKING);
+                if (s > 0) { framesWritten += s / 2; queued += s / 2; }
+            }
+            if (queued + pendingN / 2 > MAX_FRAMES && pendingN > 0) {           // too much delay: drop oldest
+                int drop = Math.min(pendingN, (int) (queued + pendingN / 2 - MAX_FRAMES) * 2);
+                System.arraycopy(pending, drop, pending, 0, pendingN - drop);
+                pendingN -= drop;
+            }
+            int room = (int) Math.max(0, trackFrames - queued) * 2;
+            int w = Math.min(room, pendingN);
+            if (w > 0) {
+                int done = audio.write(pending, 0, w, AudioTrack.WRITE_NON_BLOCKING);
+                if (done > 0) {
+                    framesWritten += done / 2;
+                    queued += done / 2;
+                    System.arraycopy(pending, done, pending, 0, pendingN - done);
+                    pendingN -= done;
+                }
+            }
+            boolean soundIdle = now - lastSoundT > 30_000_000L;
+            // let the audio clock lead: keep 50-200 ms queued by running the phone up to 2 ms ahead of /
+            // behind the device clock every 50 ms (at most 4% off real speed) - only while the device
+            // is actually playing (its head moved lately; not when the output is stalled or gone)
+            if (!turbo && !muted && !soundIdle && now - headMovedT < 200_000_000L && now - nudgeT >= 50_000_000L) {
+                long ms = queued * 1000 / Native.AUDIO_RATE;
+                if (ms < 50) baseT -= 2_000_000L;
+                else if (ms > 200) baseT += 2_000_000L;
+                nudgeT = now;
+            }
 
             if (now - lastFrame >= 16_000_000L) {
                 lastFrame = now;
