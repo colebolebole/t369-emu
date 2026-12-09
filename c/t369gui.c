@@ -14,7 +14,7 @@
 
 #define SCALE 2
 #define PANEL_W 300
-#define CHUNK 1500000ULL            /* instructions per frame of the window loop */
+
 #define MIN_HOLD 30000000ULL        /* the phone's keyboard task debounces ~16M instructions */
 
 typedef struct { int vk; int row, col; const char *label; } keymap;
@@ -37,7 +37,8 @@ static t369 *emu;
 static uint16_t screen[T369_SCREEN_W * T369_SCREEN_H];
 static struct { int down; int user_up; uint64_t since; } key_state[NKEYS];
 static int paused, shots;
-static double mips;
+static double speed, load;
+static int turbo, resync;
 static const char *stop_reason;
 static char exe_dir[MAX_PATH];
 
@@ -151,7 +152,8 @@ static void paint(HWND hwnd) {
     snprintf(text, sizeof text,
              "Samsung SGH-T369 emulator\n\n"
              "%s\n"
-             "%.2f G instructions, %.1f M/s\n"
+             "Phone speed %.0f%% of real%s\n"
+             "PC load %.0f%% (%.2f G steps)\n"
              "%s\n\n"
              "KEYS\n"
              "Arrows\tD-pad\n"
@@ -166,18 +168,17 @@ static void paint(HWND hwnd) {
              "PgUp / PgDn\tVolume\n\n"
              "P\tPause\n"
              "M\tMute sound\n"
+             "T\tTurbo (run unpaced)\n"
              "F12\tScreenshot\n\n"
              "Keys register after a short\n"
              "hold (the phone debounces).\n"
              "Java games: Menu > Media >\n"
              "Games and Apps > My games.\n"
-             "Sound %s. It plays slowed,\n"
-             "with gaps: the emulator runs\n"
-             "below the phone's real speed.\n"
+             "Sound %s.\n"
              "No End/power key or network.",
              stop_reason ? stop_reason : paused ? "PAUSED (P to resume)" : "Running",
-             g, mips,
-             g < 2.2 ? "Booting: home screen at ~2.2 G\n(about 40 seconds)" : "",
+             speed * 100, turbo ? " (TURBO)" : "", load * 100, g,
+             g < 2.0 ? "Booting: home screen in ~25 s\n(T = turbo, much faster)" : "",
              muted ? "is muted (M)" : "is on");
     RECT r = {panel.left + 14, 14, panel.right - 10, panel.bottom - 10};
     DRAWTEXTPARAMS dtp = {sizeof dtp, 12, 0, 0, 0};
@@ -191,6 +192,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
         if (lp & (1 << 30)) return 0;                                   /* auto-repeat */
         if (wp == 'P') { paused = !paused; InvalidateRect(hwnd, NULL, FALSE); return 0; }
+        if (wp == 'T') { turbo = !turbo; resync = 1; InvalidateRect(hwnd, NULL, FALSE); return 0; }
         if (wp == VK_F12) { save_screenshot(); return 0; }
         if (wp == 'M') { muted = !muted; if (muted && wave_out) waveOutReset(wave_out); InvalidateRect(hwnd, NULL, FALSE); return 0; }
         key_event((int)wp, 1);
@@ -248,24 +250,47 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
                               r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
     ShowWindow(hwnd, show);
 
-    LARGE_INTEGER freq, t0, t1; QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&t0);
-    uint64_t steps0 = 0; int frames = 0;
+    /* Real-time pacing: the phone's clock follows the PC's (T369_CLOCK_HZ per second), so games run
+     * at their real speed and sound plays without gaps. When the emulator falls more than 200 ms
+     * behind (heavy scenes) it catches up gradually instead of rushing. T toggles turbo (unpaced). */
+    timeBeginPeriod(1);
+    LARGE_INTEGER freq, now, base_t, stat_t; QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&base_t); stat_t = base_t; LARGE_INTEGER paint_t = base_t;
+    uint64_t base_clock = t369_clock(emu), stat_clock = base_clock; double busy = 0;
     MSG m;
     for (;;) {
         while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) {
-            if (m.message == WM_QUIT) { t369_destroy(emu); return 0; }
+            if (m.message == WM_QUIT) { timeEndPeriod(1); t369_destroy(emu); return 0; }
             TranslateMessage(&m); DispatchMessageA(&m);
         }
-        if (paused || stop_reason) { Sleep(30); continue; }
-        stop_reason = t369_run(emu, t369_steps(emu) + CHUNK);
-        release_keys();
-        t369_screen(emu, screen);
-        if (++frames % 4 == 0) {
-            QueryPerformanceCounter(&t1);
-            double secs = (double)(t1.QuadPart - t0.QuadPart) / freq.QuadPart;
-            if (secs > 0.5) { mips = (t369_steps(emu) - steps0) / secs / 1e6; steps0 = t369_steps(emu); t0 = t1; }
+        QueryPerformanceCounter(&now);
+        if (paused || stop_reason || resync) {
+            base_t = now; base_clock = t369_clock(emu); resync = 0;
+            if (paused || stop_reason) { Sleep(30); continue; }
         }
-        InvalidateRect(hwnd, NULL, FALSE);
-        UpdateWindow(hwnd);
+        double real = (double)(now.QuadPart - base_t.QuadPart) / freq.QuadPart;
+        uint64_t target = base_clock + (uint64_t)(real * T369_CLOCK_HZ), clk = t369_clock(emu);
+        if (turbo) target = clk + (uint64_t)(0.05 * T369_CLOCK_HZ);
+        else if (target > clk + (uint64_t)(0.2 * T369_CLOCK_HZ)) {          /* too far behind: drop the backlog */
+            base_t = now; base_clock = clk; target = clk + (uint64_t)(0.02 * T369_CLOCK_HZ);
+        }
+        if (target > clk) {
+            LARGE_INTEGER r0, r1; QueryPerformanceCounter(&r0);
+            stop_reason = t369_run_until_clock(emu, target);
+            QueryPerformanceCounter(&r1); busy += (double)(r1.QuadPart - r0.QuadPart) / freq.QuadPart;
+            release_keys();
+        } else Sleep(2);
+        if ((double)(now.QuadPart - paint_t.QuadPart) / freq.QuadPart >= 1.0 / 60) {   /* repaint at 60 Hz */
+            paint_t = now;
+            t369_screen(emu, screen);
+            InvalidateRect(hwnd, NULL, FALSE);
+            UpdateWindow(hwnd);
+        }
+        double span = (double)(now.QuadPart - stat_t.QuadPart) / freq.QuadPart;
+        if (span > 0.5) {
+            speed = (double)(t369_clock(emu) - stat_clock) / T369_CLOCK_HZ / span;   /* phone s per real s */
+            load = busy / span;                                                    /* share of PC time used */
+            stat_t = now; stat_clock = t369_clock(emu); busy = 0;
+        }
     }
 }

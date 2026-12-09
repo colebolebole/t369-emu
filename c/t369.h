@@ -57,6 +57,10 @@ void t369_set_audio_out(t369 *e, t369_pcm_fn fn, void *ud);
 /* Fast mode: run slices end on the emulated clock instead of Unicorn's per-instruction count, and
  * the hot-block statistics are off. Same behaviour, different step accounting (~7/16 clock per step). */
 void t369_set_fast(t369 *e, bool on);
+/* Emulated clock units per second of phone time (OS tick: 2^18 clock = one 4.615 ms GSM frame). */
+#define T369_CLOCK_HZ (262144.0 / 0.004615)
+const char *t369_run_until_clock(t369 *e, uint64_t target);
+uint64_t t369_clock(const t369 *e);
 void t369_audio_stats(const t369 *e, uint64_t *periods, uint64_t *frames);
 
 /* Profiling: count executed blocks per 64 KB region from emulated clock `clock` on. */

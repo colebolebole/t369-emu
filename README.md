@@ -33,11 +33,14 @@ as the first argument), and for the file system image in `disk\tfs_a.img`.
 | Page Up / Page Down | Volume up / down |
 | P / F12 | Pause / save a screenshot (`screenshot_NNN.bmp` next to the exe) |
 | M | Mute / unmute sound |
+| T | Turbo: run as fast as the PC can (unpaced) |
 
-The home screen appears after about 40 seconds (≈2.0 G steps at ~55-70 M/s), with the T-Mobile
-start-up melody. Each key press is held for at least 30 M steps inside the phone, because its
-keyboard task debounces; a quick tap still registers. The emulator runs at roughly half the
-real phone's speed, so **sound plays with gaps** (it is produced slower than real time).
+The phone runs **at its real speed**: the window paces the emulated clock to the PC's, so the
+home screen (with the T-Mobile start-up melody) appears after about 25 seconds, as on the phone,
+games run at their real speed and sound plays without gaps. The panel shows the phone's speed
+(100% = real) and how much of one PC core that takes (about 1% on the idle home screen). Press
+**T** for turbo (unpaced; boot in a few seconds). Each key press is held for at least 30 M steps
+inside the phone, because its keyboard task debounces; a quick tap still registers.
 
 Java games: Menu → Media → Games and Apps → My games → pick one → Start.
 - **Holdem**: "Enable Sound?" has *No* on the left (F1) and *Yes* on the right (F2). With sound on,
@@ -52,7 +55,7 @@ Estimates as of 2026-12-09. "Full" means: the phone boots on an Android device a
 its UI and Java games show on screen, keys work, and the games are playable with sound.
 
 ```
-Overall                     █████████████░░░░░░░  ~67%
+Overall                     ██████████████░░░░░░  ~72%
 
 Boot to home screen         ████████████████████  100%  animation, logo, home screen, no fatal errors
 Phone's file system         ██████████████████░░   90%  FAT image of the TFS package; writes not saved between runs
@@ -61,13 +64,13 @@ UI display (menus, screens) █████████████████�
 Keypad                      █████████████████░░░   85%  whole matrix mapped; End/power key and QWERTY slide missing
 Java games running          ████████████████░░░░   80%  Holdem + COLLAPSE! play (sound off); Midnight Pool 2 stays white
 Java games on screen        ██████████████████░░   90%  shown from the composited frame buffer
-Speed (real time)           ██████████░░░░░░░░░░   50%  ~55-70 M steps/s; about half real time; boot ≈ 40 s
+Speed (real time)           ███████████████████░   95%  paced to real time; ~2x headroom in busy games, 6x overall
 Sound                       ████████████░░░░░░░░   60%  melodies + game music play (WAV/speakers); key tones, pause/resume missing
 Network (fake GSM)          ░░░░░░░░░░░░░░░░░░░░    0%  stays on "Searching"; not needed for games
 Android app                 ░░░░░░░░░░░░░░░░░░░░    0%  C core is portable; needs Unicorn for Android + UI
 ```
 
-Next milestone: sound pause/resume in the audio port (Holdem's table), key tones, then speed.
+Next milestone: sound pause/resume in the audio port (Holdem's table), key tones, Midnight Pool 2.
 
 ## Status (2026-12-09)
 **The firmware boots to the T-Mobile home screen with a fake SIM card, and the phone can be
@@ -79,7 +82,7 @@ firmware. No fatal errors in a 5-billion-instruction session.
   doesn't exist) (`shots/sim/sim_sheet.png`). Without the fake SIM (`--no-sim`): "Insert SIM".
 - The phone's own files are served from a FAT image of its TFS package.
 - Not yet: network (GSM is a stand-in, so "Searching" forever), the power/End key (on the power
-  chip), the QWERTY keyboard (slide open), key tones, real-time speed (about half speed; boot to home ≈ 40 s).
+  chip), the QWERTY keyboard (slide open), key tones. Speed: real time (boot to home ≈ 25 s).
 
 ![boot](shots/contact_sheet.png)
 
@@ -270,9 +273,36 @@ out of the emulator (`--wav FILE` in the CLI, speakers in `T369 Emulator.exe`).
   Holdem pauses and resumes its music when the table opens, the port's buffer queue ends up empty
   and the game waits for it. Midnight Pool 2's white screen is unrelated to sound.
 
+### Speed (eighth session)
+**The emulator now runs the phone at its real speed with room to spare.** A Holdem session (boot,
+menus, a hand of poker; 7 G steps, ~54 s of phone time) went from 128 s to 8.5 s of PC time:
+about 6x faster than the real phone overall and ~2x in busy game scenes. Behaviour is unchanged
+(same screens frame for frame, except a frame of dealing animation). What made the difference,
+found with a sampling profiler (symbolised from a linker map):
+- **Idle skipping** (9x on idle stretches). The idle task loops at `0x200A0BC8` (watchdog kick, then
+  the sleep routine `0x2024D7C0`, which on the phone stops the CPU until an interrupt). It only runs
+  when every task is blocked, so the clock jumps straight to the next event (timer tick, display or
+  DMA completion, audio step). The phone is idle ~70-80% of the time.
+- **Read-only flash mapping** (1.5x). A write hook on the NOR flash range made Unicorn send every
+  load and store of the whole system through its slow path. The flash is now mapped read-only onto
+  its host buffer; the rare NOR command writes trap (`UC_HOOK_MEM_WRITE_PROT`) and are stored in the
+  buffer directly.
+- **Native inner loops** (1.2x in games). The screen copy/rotate loop (`0x208544C0`) and a 16-bit
+  fill (`0x20853E90`) ran one 4-instruction block per pixel; they now run in C on the RAM buffer
+  (RAM is mapped onto a host buffer too), leaving registers, flags and the emulated clock as the
+  loop would.
+- Smaller: a lookup cache for device registers read on every block, an I2C early-out, and the
+  interrupt check cached until interrupt state changes; run slices end on the clock (earlier).
+- **Real-time pacing** in the window (`t369_run_until_clock`, `T369_CLOCK_HZ` = 2^18 clock per
+  4.615 ms GSM frame), with a 200 ms catch-up limit; **T** toggles turbo.
+- What's left in the profile is mostly Unicorn's store path: this Unicorn build keeps RAM pages on
+  its slow "may contain code" write path. Fixing that means patching and rebuilding Unicorn.
+- One new level-2 error at boot (`0xC1013700`, a state check in the network stack, processes
+  0x3F/0x40) comes from the changed timing; it is suppressed like the others and boot is unaffected.
+
 ### Next
-Stream pause/resume in the audio port, key tones, Midnight Pool 2, then more speed (idle
-skipping), the power/End key, QWERTY keyboard and a fake network.
+Stream pause/resume in the audio port, key tones, Midnight Pool 2, the power/End key, QWERTY
+keyboard and a fake network. Speed headroom for Android: rebuild Unicorn with the store-path fix.
 
 ## Hardware worked out so far
 | Address | What |
@@ -312,7 +342,7 @@ handler, context; the context's second word is the device base address).
 
 ## C core (`c/`) — use this for long runs
 `c/t369.c` + `c/t369.h` are a C port of `emu.py`'s core: same device models, same report. They're
-about **100x faster** than Python (~55-70 M steps/s with the default fast run loop)
+far faster than Python (a 7 G-step session in ~9 s with the default fast mode: idle skipping, native loops)
 and are written to be embedded in the Android app later (no globals, no console I/O in the core).
 It reproduces the Python runs exactly (same interrupts, errors, I2C traffic and final state).
 
