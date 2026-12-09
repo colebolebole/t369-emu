@@ -119,9 +119,12 @@ static void paint(HWND hwnd) {
              "F12\tScreenshot\n\n"
              "Keys register after a short\n"
              "hold (the phone debounces).\n"
-             "No End/power key, network\n"
-             "or sound yet. Java games show\n"
-             "only their splash screen.",
+             "Java games: Menu > Media >\n"
+             "Games and Apps > My games.\n"
+             "Answer NO to 'Enable sound?'\n"
+             "(no sound yet: the game\n"
+             "would freeze).\n"
+             "No End/power key or network.",
              stop_reason ? stop_reason : paused ? "PAUSED (P to resume)" : "Running",
              g, mips,
              g < 1.6 ? "Booting: home screen at ~1.6 G\n(about 2 minutes)" : "");

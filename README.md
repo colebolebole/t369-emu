@@ -37,33 +37,37 @@ The home screen appears after about 2 minutes (≈1.6 G instructions at ~15 M/s)
 is held for at least 30 M instructions (~2 s) inside the phone, because its keyboard task
 debounces; a quick tap still registers. The UI is slow compared with the real phone.
 
+Java games: Menu → Media → Games and Apps → My games → pick one → Start. Answer **No** to
+Holdem's "Enable Sound?" (left soft key, F1); with sound on it freezes because audio isn't emulated.
+
 ## Progress to a full working emulator on Android
 
 Estimates as of 2026-12-08. "Full" means: the phone boots on an Android device at usable speed,
 its UI and Java games show on screen, keys work, and the games are playable with sound.
 
 ```
-Overall                     ██████████░░░░░░░░░░  ~50%
+Overall                     ████████████░░░░░░░░  ~60%
 
 Boot to home screen         ████████████████████  100%  animation, logo, home screen, no fatal errors
 Phone's file system         ██████████████████░░   90%  FAT image of the TFS package; writes not saved between runs
 Fake SIM card               ██████████████████░░   90%  home screen, menus; no SIM toolkit, phone book is empty
 UI display (menus, screens) ██████████████████░░   90%  read from the screen buffer; frame interrupts fixed
 Keypad                      █████████████████░░░   85%  whole matrix mapped; End/power key and QWERTY slide missing
-Java games running          ████████████░░░░░░░░   60%  VM starts the game and draws frames into RAM
-Java games on screen        ██░░░░░░░░░░░░░░░░░░   10%  needs the 2D graphics engine + LCD transfer engine
+Java games running          ████████████████░░░░   80%  Holdem plays (menus, table, betting); sound-on freezes it
+Java games on screen        ██████████████████░░   90%  shown from the composited frame buffer
 Speed (real time)           ████░░░░░░░░░░░░░░░░   20%  ~15M instr/s on a PC; boot to home ≈ 1.8 min
 Sound                       ░░░░░░░░░░░░░░░░░░░░    0%  not started (DSP is a stand-in)
 Network (fake GSM)          ░░░░░░░░░░░░░░░░░░░░    0%  stays on "Searching"; not needed for games
 Android app                 ░░░░░░░░░░░░░░░░░░░░    0%  C core is portable; needs Unicorn for Android + UI
 ```
 
-Next milestone: Java game frames on screen (2D engine), then playable games with keys.
+Next milestone: try the other two games, then sound (so games don't freeze with sound on).
 
 ## Status (2026-12-08)
 **The firmware boots to the T-Mobile home screen with a fake SIM card, and the phone can be
 operated with its keys**: menus, the dialer, settings, and the Games and Apps list, where the
-built-in Java games start (Java splash screen). Everything on screen is drawn by the phone's own
+built-in Java games run: **Holdem is playable** (answer *No* to its sound prompt; with sound on it
+freezes at its menu). Everything on screen is drawn by the phone's own
 firmware. No fatal errors in a 5-billion-instruction session.
 - Boot: power-on animation → "Samsung SGH-T369" → home screen ("Searching" for a network, which
   doesn't exist) (`shots/sim/sim_sheet.png`). Without the fake SIM (`--no-sim`): "Insert SIM".
@@ -192,23 +196,23 @@ landscape. Default inputs are now `0xFFFFFDFF` (slide closed). `--gpio ffffffff`
   - Command sequencer ("DMA", driver 0x22, `0x502A0000`, line 8 = source 40): started by writing
     bit 1 to `+0x00`; status `+0x10` bit 0 = done. The model completes it at once.
   - Result: no more panel resets; boot to the home screen takes ~1.55 G steps instead of ~2.4 G.
-- **Java runs** (Holdem Demo): the VM opens the .jad/.jar, loads classes and creates its record
-  store; the game's title screen is drawn into RAM (e.g. `0x311885C0`, landscape image rotated in
-  a 240×320 buffer). **It doesn't reach the screen buffer**: game frames are composed by the
-  **2D graphics engine** `0x50220000` (source 35), not in software. The sequencer's command list
-  (`0x31F01078`) is a list of (address, value, mask) register writes and status waits that start
-  the 2D engine with a job descriptor (`+0x0C`, e.g. `0x31ACC6FC`: linked source/destination
-  descriptors, 320×240 surfaces, stride 480) and then the **LCD transfer engine** `0x50230000`
-  (`+0x14` job: panel commands 0x2A/0x2B/0x2C with data chains) which streams the result from the
-  engine's internal frame memory (`0x6027xxxx`/`0x6028xxxx`) to the S6D04H0 panel.
-  The UI's own screens are drawn in software into `LCD_SCR_BUFFER`, which is why they show.
+- **Java runs and shows on screen.** The 2D graphics engine `0x50220000` (source 35) doesn't
+  draw anything itself: each frame the sequencer's command list (`0x31F01078`, triplets of
+  (address, value, mask) register writes plus status waits) starts the 2D engine with a job
+  (`+0x0C`) that copies the **composited 240×320 frame at `0x306D47E0`** (UI and Java layers,
+  right after the LCD driver's state struct) in 16×16 tiles (linked lists, 75 tiles per 240×80
+  band) into on-chip RAM (`0x6027xxxx`/`0x6028xxxx`, a 128 KB allocator at `0x2055B5D4`), then
+  starts the **LCD transfer engine** `0x50230000` (`+0x14` job: panel commands 0x2A/0x2B/0x2C
+  with data chains) to stream the tiles to the S6D04H0 panel. `t369_screen()` now reads the
+  composited frame directly (the old `LCD_SCR_BUFFER` only holds the UI layer).
+- Holdem Demo: title, "Enable Sound?", menu, nickname, the poker table with three opponents,
+  betting menu and dealing all work with the keypad (`shots/java/nosound_sheet.png`). Answering
+  *Yes* to sound freezes the game at its menu (no audio hardware/DSP).
 - New diagnostics: `--profile-from CLOCK` (CPU time per 64 KB code region), `--trace-mem-reg R`.
 
 ### Next
-Emulate the sequencer's register writes and the 2D engine's job descriptors (at least the
-copy/rotate cases Java uses) so game frames reach the screen; then the power/End key, QWERTY
-keyboard, a fake network, speed (13–15 M instr/s; the boot to the idle screen takes ~2 min), then the
-Android port. The DSP is still a stand-in (no GSM/audio); I2C devices 0x68 and 0x25 never answer.
+Try COLLAPSE! and Midnight Pool 2; audio (so sound-on doesn't freeze games), the power/End key,
+QWERTY keyboard, a fake network, speed
 
 ## Hardware worked out so far
 | Address | What |

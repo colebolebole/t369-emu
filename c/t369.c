@@ -87,6 +87,7 @@ struct t369 {
     /* display engine 0x50220000 (source 35) and its command DMA 0x502A0000 (source 40) */
     uint32_t de_status, dma_status; uint64_t de_due, dma_due;
     uint32_t sub_pending;
+    uint64_t frames_composed;        /* display sequencer runs (frames sent to the panel) */
     uint64_t prof_from; uint32_t *prof;   /* block counts per 64 KB region from clock prof_from */           /* secondary interrupt controller 0x50290000: line k = handler 32+k */
 
     /* devices */
@@ -799,8 +800,15 @@ void t369_print_watch(t369 *e, void *fp) {
 /* ---- screen: the firmware's main-LCD screen buffer (LCD_SCR_BUFFER in its MCC_LCD_DUMP screen
  * capture code at 0x2016DDC0): 240x320 RGB565, row-major, at a fixed PSRAM address. ---- */
 #define SCR_BUFFER 0x30306BF6u
+/* The frame that actually goes to the panel: the LCD driver composes the UI and Java layers into
+ * this 240x320 RGB565 buffer (right after its state struct at 0x306D47C0); each frame the 2D engine
+ * (0x50220000) copies it in 16x16 tiles into on-chip RAM (0x6027xxxx/0x6028xxxx) and the LCD engine
+ * (0x50230000) streams the tiles to the S6D04H0 panel. Its address is the source surface of every
+ * 2D job (job+0 -> tile -> +8 -> surface descriptor +0). Java games only appear here. */
+#define COMPOSED_BUFFER 0x306D47E0u
 bool t369_screen(t369 *e, uint16_t *out) {
-    return uc_mem_read(e->uc, SCR_BUFFER, out, T369_SCREEN_W * T369_SCREEN_H * 2) == UC_ERR_OK;
+    uint32_t src = e->frames_composed ? COMPOSED_BUFFER : SCR_BUFFER;   /* before the first frame: boot screens */
+    return uc_mem_read(e->uc, src, out, T369_SCREEN_W * T369_SCREEN_H * 2) == UC_ERR_OK;
 }
 void t369_key(t369 *e, int row, int col, bool down) {
     if (row < 0 || row > 7 || col < 0 || col > 7) return;
@@ -959,7 +967,7 @@ static void on_block(uc_engine *uc, uint64_t addr64, uint32_t size, void *ud) {
     }
     e->recent[e->recent_pos++ % RECENT_CAP] = addr;
     if (e->prof && e->clock >= e->prof_from) e->prof[addr >> 16]++;
-    if (e->dma_due && e->clock >= e->dma_due) { e->dma_due = 0; e->dma_status |= 1; e->sub_pending |= 1u << 8; t369_raise_irq(e, 10); }
+    if (e->dma_due && e->clock >= e->dma_due) { e->dma_due = 0; e->dma_status |= 1; e->frames_composed++; e->sub_pending |= 1u << 8; t369_raise_irq(e, 10); }
     if (e->de_due && e->clock >= e->de_due) { e->de_due = 0; e->de_status |= 2; e->sub_pending |= 1u << 3; t369_raise_irq(e, 10); }
     if (e->path_state == 1) {
         if (addr == e->path_ret && rreg(e, UC_ARM_REG_SP) >= e->path_sp) e->path_state = 2;
