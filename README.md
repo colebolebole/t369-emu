@@ -15,6 +15,28 @@ Not included in this repository (copyrighted or large; get them yourself):
 Then: build with `c\build.bat` (MSVC), build the disk image, and run
 `c\t369emu.exe --fw <firmware folder> --steps 1700m --shot home.bmp`.
 
+## Playing it: `T369 Emulator.exe`
+A window that runs the emulator continuously, shows the phone's screen at 2× and takes keyboard
+input. Build it with `c\build_gui.bat`; it's written to the `t369-emu` folder. It looks for the
+firmware in `firmware\` next to the exe, then `..\downloads\t369fw\T369UVJK3` (or pass the folder
+as the first argument), and for the file system image in `disk\tfs_a.img`.
+
+| PC key | Phone key |
+|---|---|
+| Arrow keys | D-pad |
+| Enter | OK |
+| F1 / F2 | Left soft key (Menu) / right soft key |
+| F3 | Call / Send |
+| Backspace | Clear / Back |
+| 0-9 (top row or numpad) | Number keys |
+| `[` or numpad `*` / `]` or numpad `/` | `*` / `#` |
+| Page Up / Page Down | Volume up / down |
+| P / F12 | Pause / save a screenshot (`screenshot_NNN.bmp` next to the exe) |
+
+The home screen appears after about 2 minutes (≈1.6 G instructions at ~15 M/s). Each key press
+is held for at least 30 M instructions (~2 s) inside the phone, because its keyboard task
+debounces; a quick tap still registers. The UI is slow compared with the real phone.
+
 ## Progress to a full working emulator on Android
 
 Estimates as of 2026-12-08. "Full" means: the phone boots on an Android device at usable speed,

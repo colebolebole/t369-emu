@@ -1,0 +1,213 @@
+/* T369 emulator window: runs the emulator core continuously, shows the phone's screen and maps the
+ * PC keyboard to the phone's keys. Win32 + GDI, no other dependencies.
+ *
+ * Firmware: first argument, else <exe dir>\firmware, else <exe dir>\..\downloads\t369fw\T369UVJK3.
+ * File system image: <exe dir>\disk\tfs_a.img (built by tools\make_fat.py).
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include "t369.h"
+
+#define SCALE 2
+#define PANEL_W 300
+#define CHUNK 1500000ULL            /* instructions per frame of the window loop */
+#define MIN_HOLD 30000000ULL        /* the phone's keyboard task debounces ~16M instructions */
+
+typedef struct { int vk; int row, col; const char *label; } keymap;
+static const keymap KEYS[] = {
+    {VK_UP, 0, 0, "Up"}, {VK_DOWN, 1, 5, "Down"}, {VK_LEFT, 0, 2, "Left"}, {VK_RIGHT, 0, 4, "Right"},
+    {VK_RETURN, 0, 3, "OK"}, {VK_F1, 1, 0, "Left soft"}, {VK_F2, 0, 1, "Right soft"},
+    {VK_F3, 1, 2, "Call / Send"}, {VK_BACK, 1, 4, "Clear / Back"},
+    {VK_PRIOR, 4, 4, "Volume up"}, {VK_NEXT, 4, 3, "Volume down"},
+    {'0', 2, 0, NULL}, {'1', 2, 1, NULL}, {'2', 2, 2, NULL}, {'3', 3, 0, NULL}, {'4', 3, 1, NULL},
+    {'5', 3, 2, NULL}, {'6', 3, 3, NULL}, {'7', 4, 0, NULL}, {'8', 4, 1, NULL}, {'9', 3, 4, NULL},
+    {VK_NUMPAD0, 2, 0, NULL}, {VK_NUMPAD1, 2, 1, NULL}, {VK_NUMPAD2, 2, 2, NULL}, {VK_NUMPAD3, 3, 0, NULL},
+    {VK_NUMPAD4, 3, 1, NULL}, {VK_NUMPAD5, 3, 2, NULL}, {VK_NUMPAD6, 3, 3, NULL}, {VK_NUMPAD7, 4, 0, NULL},
+    {VK_NUMPAD8, 4, 1, NULL}, {VK_NUMPAD9, 3, 4, NULL},
+    {VK_MULTIPLY, 2, 3, NULL}, {VK_OEM_4, 2, 3, NULL},        /* * : numpad * or [ */
+    {VK_DIVIDE, 2, 4, NULL}, {VK_OEM_6, 2, 4, NULL},          /* # : numpad / or ] */
+};
+#define NKEYS (sizeof KEYS / sizeof KEYS[0])
+
+static t369 *emu;
+static uint16_t screen[T369_SCREEN_W * T369_SCREEN_H];
+static struct { int down; int user_up; uint64_t since; } key_state[NKEYS];
+static int paused, shots;
+static double mips;
+static const char *stop_reason;
+static char exe_dir[MAX_PATH];
+
+static void key_event(int vk, int down) {
+    for (size_t i = 0; i < NKEYS; i++) {
+        if (KEYS[i].vk != vk) continue;
+        if (down && !key_state[i].down) {
+            key_state[i].down = 1; key_state[i].user_up = 0; key_state[i].since = t369_steps(emu);
+            t369_key(emu, KEYS[i].row, KEYS[i].col, true);
+        } else if (!down && key_state[i].down) {
+            key_state[i].user_up = 1;           /* released once held long enough (see release_keys) */
+        }
+    }
+}
+static void release_keys(void) {
+    uint64_t now = t369_steps(emu);
+    for (size_t i = 0; i < NKEYS; i++)
+        if (key_state[i].down && key_state[i].user_up && now - key_state[i].since >= MIN_HOLD) {
+            key_state[i].down = 0;
+            t369_key(emu, KEYS[i].row, KEYS[i].col, false);
+        }
+}
+
+static void save_screenshot(void) {
+    char path[MAX_PATH + 64];
+    snprintf(path, sizeof path, "%s\\screenshot_%03d.bmp", exe_dir, ++shots);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    const int w = T369_SCREEN_W, h = T369_SCREEN_H, row = w * 3;
+    BITMAPFILEHEADER fh = {0}; BITMAPINFOHEADER ih = {0};
+    fh.bfType = 0x4D42; fh.bfOffBits = sizeof fh + sizeof ih; fh.bfSize = fh.bfOffBits + row * h;
+    ih.biSize = sizeof ih; ih.biWidth = w; ih.biHeight = h; ih.biPlanes = 1; ih.biBitCount = 24;
+    fwrite(&fh, sizeof fh, 1, f); fwrite(&ih, sizeof ih, 1, f);
+    unsigned char line[T369_SCREEN_W * 3];
+    for (int y = h - 1; y >= 0; y--) {
+        for (int x = 0; x < w; x++) {
+            uint16_t c = screen[y * w + x];
+            line[x * 3] = (unsigned char)((c & 0x1F) * 255 / 31);
+            line[x * 3 + 1] = (unsigned char)(((c >> 5) & 0x3F) * 255 / 63);
+            line[x * 3 + 2] = (unsigned char)((c >> 11) * 255 / 31);
+        }
+        fwrite(line, 1, sizeof line, f);
+    }
+    fclose(f);
+}
+
+static void paint(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    struct { BITMAPINFOHEADER h; DWORD masks[3]; } bi = {0};
+    bi.h.biSize = sizeof bi.h; bi.h.biWidth = T369_SCREEN_W; bi.h.biHeight = -T369_SCREEN_H;
+    bi.h.biPlanes = 1; bi.h.biBitCount = 16; bi.h.biCompression = BI_BITFIELDS;
+    bi.masks[0] = 0xF800; bi.masks[1] = 0x07E0; bi.masks[2] = 0x001F;
+    StretchDIBits(dc, 0, 0, T369_SCREEN_W * SCALE, T369_SCREEN_H * SCALE, 0, 0, T369_SCREEN_W, T369_SCREEN_H,
+                  screen, (BITMAPINFO *)&bi, DIB_RGB_COLORS, SRCCOPY);
+
+    RECT panel = {T369_SCREEN_W * SCALE, 0, T369_SCREEN_W * SCALE + PANEL_W, T369_SCREEN_H * SCALE};
+    FillRect(dc, &panel, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(230, 230, 230));
+    HFONT font = CreateFontA(16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+    HFONT old = SelectObject(dc, font);
+    char text[2048];
+    double g = t369_steps(emu) / 1e9;
+    snprintf(text, sizeof text,
+             "Samsung SGH-T369 emulator\n\n"
+             "%s\n"
+             "%.2f G instructions, %.1f M/s\n"
+             "%s\n\n"
+             "KEYS\n"
+             "Arrows\tD-pad\n"
+             "Enter\tOK\n"
+             "F1\tLeft soft key (Menu)\n"
+             "F2\tRight soft key\n"
+             "F3\tCall / Send\n"
+             "Backspace\tClear / Back\n"
+             "0-9\tNumber keys\n"
+             "[  or  num *\t*\n"
+             "]  or  num /\t#\n"
+             "PgUp / PgDn\tVolume\n\n"
+             "P\tPause\n"
+             "F12\tScreenshot\n\n"
+             "Keys register after a short\n"
+             "hold (the phone debounces).\n"
+             "No End/power key, network\n"
+             "or sound yet. Java games show\n"
+             "only their splash screen.",
+             stop_reason ? stop_reason : paused ? "PAUSED (P to resume)" : "Running",
+             g, mips,
+             g < 1.6 ? "Booting: home screen at ~1.6 G\n(about 2 minutes)" : "");
+    RECT r = {panel.left + 14, 14, panel.right - 10, panel.bottom - 10};
+    DRAWTEXTPARAMS dtp = {sizeof dtp, 12, 0, 0, 0};
+    DrawTextExA(dc, text, -1, &r, DT_LEFT | DT_EXPANDTABS | DT_TABSTOP, &dtp);
+    SelectObject(dc, old); DeleteObject(font);
+    EndPaint(hwnd, &ps);
+}
+
+static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_KEYDOWN: case WM_SYSKEYDOWN:
+        if (lp & (1 << 30)) return 0;                                   /* auto-repeat */
+        if (wp == 'P') { paused = !paused; InvalidateRect(hwnd, NULL, FALSE); return 0; }
+        if (wp == VK_F12) { save_screenshot(); return 0; }
+        key_event((int)wp, 1);
+        return 0;
+    case WM_KEYUP: case WM_SYSKEYUP:
+        key_event((int)wp, 0);
+        return 0;
+    case WM_PAINT: paint(hwnd); return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static int dir_exists_file(const char *dir, const char *file) {
+    char p[MAX_PATH * 2];
+    snprintf(p, sizeof p, "%s\\%s", dir, file);
+    return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
+}
+
+int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
+    (void)prev;
+    GetModuleFileNameA(NULL, exe_dir, MAX_PATH);
+    char *slash = strrchr(exe_dir, '\\'); if (slash) *slash = 0;
+
+    char fw[MAX_PATH * 2] = {0};
+    if (cmd && *cmd) { snprintf(fw, sizeof fw, "%s", cmd); size_t n = strlen(fw); if (n && fw[0] == '"') { memmove(fw, fw + 1, n); n--; } if (n && fw[n - 1] == '"') fw[n - 1] = 0; }
+    if (!fw[0] || !dir_exists_file(fw, "T369UVJK3.cla")) snprintf(fw, sizeof fw, "%s\\firmware", exe_dir);
+    if (!dir_exists_file(fw, "T369UVJK3.cla")) snprintf(fw, sizeof fw, "%s\\..\\downloads\\t369fw\\T369UVJK3", exe_dir);
+    if (!dir_exists_file(fw, "T369UVJK3.cla")) {
+        MessageBoxA(NULL, "Firmware not found.\n\nPut BootGen.cla and T369UVJK3.cla in a 'firmware' folder next to "
+                    "this program, or pass the firmware folder as the first argument.", "T369 emulator", MB_ICONERROR);
+        return 1;
+    }
+    const char *err = NULL;
+    emu = t369_create(fw, &err);
+    if (!emu) { MessageBoxA(NULL, err ? err : "cannot start", "T369 emulator", MB_ICONERROR); return 1; }
+    char disk[MAX_PATH * 2];
+    snprintf(disk, sizeof disk, "%s\\disk\\tfs_a.img", exe_dir);
+    if (!t369_set_disk_image(emu, disk))
+        MessageBoxA(NULL, "disk\\tfs_a.img not found next to this program: the phone will boot without its files "
+                    "(no images, games or fonts). Build it with tools\\make_fat.py.", "T369 emulator", MB_ICONWARNING);
+    t369_set_sim(emu, true);
+
+    WNDCLASSA wc = {0};
+    wc.lpfnWndProc = wndproc; wc.hInstance = inst; wc.lpszClassName = "T369Emu";
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW); wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    RegisterClassA(&wc);
+    RECT r = {0, 0, T369_SCREEN_W * SCALE + PANEL_W, T369_SCREEN_H * SCALE};
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    AdjustWindowRect(&r, style, FALSE);
+    HWND hwnd = CreateWindowA("T369Emu", "Samsung SGH-T369 emulator", style, CW_USEDEFAULT, CW_USEDEFAULT,
+                              r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+    ShowWindow(hwnd, show);
+
+    LARGE_INTEGER freq, t0, t1; QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&t0);
+    uint64_t steps0 = 0; int frames = 0;
+    MSG m;
+    for (;;) {
+        while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) { t369_destroy(emu); return 0; }
+            TranslateMessage(&m); DispatchMessageA(&m);
+        }
+        if (paused || stop_reason) { Sleep(30); continue; }
+        stop_reason = t369_run(emu, t369_steps(emu) + CHUNK);
+        release_keys();
+        t369_screen(emu, screen);
+        if (++frames % 4 == 0) {
+            QueryPerformanceCounter(&t1);
+            double secs = (double)(t1.QuadPart - t0.QuadPart) / freq.QuadPart;
+            if (secs > 0.5) { mips = (t369_steps(emu) - steps0) / secs / 1e6; steps0 = t369_steps(emu); t0 = t1; }
+        }
+        InvalidateRect(hwnd, NULL, FALSE);
+        UpdateWindow(hwnd);
+    }
+}
