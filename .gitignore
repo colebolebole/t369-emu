@@ -1,0 +1,30 @@
+# Copyrighted firmware data and images built from it
+disk/
+*.cla
+*.tfs
+*.img
+*.bin
+
+# Third-party binaries (download separately; headers are kept)
+third_party/unicorn/lib/
+
+# Build outputs and logs
+*.exe
+*.obj
+*.pdb
+*.ilk
+c/build.log
+c/sweep/
+*.log
+
+# Python environment
+.venv/
+__pycache__/
+
+# Raw test frames and scratch output (summary sheets are kept)
+shots/**/*.bmp
+shots/fast/jfb_*.png
+shots/fast/cands.png
+shots/fast/osd.png
+shots/**/*.txt
+shots/**/*.log

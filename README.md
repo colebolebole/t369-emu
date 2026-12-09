@@ -1,0 +1,296 @@
+# t369-emu: low-level Samsung SGH-T369 emulator (work in progress)
+
+Boots the **real T369 firmware** (`downloads/t369fw/T369UVJK3`) on an emulated ARM CPU, and logs
+every hardware register access so the undocumented chip can be worked out piece by piece.
+This is separate from the LinxUlate app (`../app`), which runs the phone's Java games directly.
+
+## Getting started
+Not included in this repository (copyrighted or large; get them yourself):
+- **Firmware** T369UVJK3 (`BootGen.cla`, `T369UVJK3.cla`, `.tfs`, `.cfg`), e.g. from the Internet
+  Archive item `samsung-sgh-t-series.-7z` → `SGH-T369\T369UVJK3.7z`.
+- **Unicorn 2.1.4** static library: put `unicorn.lib` in `third_party/unicorn/lib/` (headers are
+  included under `third_party/unicorn/include`).
+- The file system image `disk/tfs_a.img` (build it with `tools/make_fat.py`, below).
+
+Then: build with `c\build.bat` (MSVC), build the disk image, and run
+`c\t369emu.exe --fw <firmware folder> --steps 1700m --shot home.bmp`.
+
+## Progress to a full working emulator on Android
+
+Estimates as of 2026-12-08. "Full" means: the phone boots on an Android device at usable speed,
+its UI and Java games show on screen, keys work, and the games are playable with sound.
+
+```
+Overall                     ██████████░░░░░░░░░░  ~50%
+
+Boot to home screen         ████████████████████  100%  animation, logo, home screen, no fatal errors
+Phone's file system         ██████████████████░░   90%  FAT image of the TFS package; writes not saved between runs
+Fake SIM card               ██████████████████░░   90%  home screen, menus; no SIM toolkit, phone book is empty
+UI display (menus, screens) ██████████████████░░   90%  read from the screen buffer; frame interrupts fixed
+Keypad                      █████████████████░░░   85%  whole matrix mapped; End/power key and QWERTY slide missing
+Java games running          ████████████░░░░░░░░   60%  VM starts the game and draws frames into RAM
+Java games on screen        ██░░░░░░░░░░░░░░░░░░   10%  needs the 2D graphics engine + LCD transfer engine
+Speed (real time)           ████░░░░░░░░░░░░░░░░   20%  ~15M instr/s on a PC; boot to home ≈ 1.8 min
+Sound                       ░░░░░░░░░░░░░░░░░░░░    0%  not started (DSP is a stand-in)
+Network (fake GSM)          ░░░░░░░░░░░░░░░░░░░░    0%  stays on "Searching"; not needed for games
+Android app                 ░░░░░░░░░░░░░░░░░░░░    0%  C core is portable; needs Unicorn for Android + UI
+```
+
+Next milestone: Java game frames on screen (2D engine), then playable games with keys.
+
+## Status (2026-12-08)
+**The firmware boots to the T-Mobile home screen with a fake SIM card, and the phone can be
+operated with its keys**: menus, the dialer, settings, and the Games and Apps list, where the
+built-in Java games start (Java splash screen). Everything on screen is drawn by the phone's own
+firmware. No fatal errors in a 5-billion-instruction session.
+- Boot: power-on animation → "Samsung SGH-T369" → home screen ("Searching" for a network, which
+  doesn't exist) (`shots/sim/sim_sheet.png`). Without the fake SIM (`--no-sim`): "Insert SIM".
+- The phone's own files are served from a FAT image of its TFS package.
+- Not yet: network (GSM is a stand-in, so "Searching" forever), the power/End key (on the power
+  chip), the QWERTY keyboard (slide open), sound, real-time speed (~15M instr/s; boot to home ≈ 1.8 min).
+
+![boot](shots/contact_sheet.png)
+
+| Stage | State |
+|---|---|
+| BootGen (first-stage bootloader) | runs: memory controller, PLL/clocks, PSRAM, MPU |
+| Main firmware reset + C runtime | runs (ARM semihosting emulated: console open/write) |
+| CPU checks (TCM size register, TCM regions) | emulated: 32 KB ITCM at 0, DTCM moved to 0x50700000 |
+| Debug UART | emulated, prints `IIIIIIII` (sync pattern for a PC service tool) |
+| Interrupt controller + IRQ exception entry | **emulated** (edge and level sources, priorities, ack) |
+| Timer block 0x50501000 (IRQ 20) | emulated: counter, wrap period, wrap interrupt |
+| I2C controllers (NXP style) | **emulated**, interrupt-driven; power chip at 0x09 is a logged register file |
+| GPIO inputs (0x50303070) | emulated; idle **high** (pull-ups). Pin 5 = microSD card-detect (active-low): no card |
+| Samsung OneNAND (0x44000000) | **emulated** in C: 1 Gbit, IDs, load/program/erase commands; starts erased |
+| NOR flash (erase, buffered program) | emulated, 128 KB blocks; the file system is written here |
+| Clock/PLL "ready" bits, misc self-clearing bits | emulated |
+| Baseband DSP | stand-in: boot handshake, mailbox-free/reply flags, version reply 0x307; **code download skipped** |
+| USB device stack | its fatal "no configuration" error **patched** (`PATCHES`) |
+| Fatal errors | **logged and suppressed** (`SUPPRESS_FATAL`) |
+| User file system (TFS4 drive `/a/`) | **served from a FAT16 image** (`disk/tfs_a.img`, see below) in place of XSR STL vol 0 / part 8 |
+| Display engine 0x50220000 (driver 0x1E) | module ID register answers 0x3600; renderer runs; screen read from `LCD_SCR_BUFFER` |
+| "Peer ready" status 0x50505018 bit 0 | reads 1 (DSP command handshake at 0x202BB5EC) |
+| Keypad controller 0x50507000 (IRQ 16, driver 7) | **emulated**: 8 row registers of column bits at +0x40 (also mirrored at 0x50308040), +0x08 bit 0 = "no new data" |
+| SIM card | **faked at the driver-message level** (`c/sim.c`, see below) |
+| Slide sensor (GPIO pin 9) | low = closed (portrait UI, default); high = QWERTY slide open (landscape UI) |
+| Sound, power/End key, QWERTY keyboard, GSM network | not yet |
+
+### RTOS layout (found with the task inspector, `t369emu --tasks`)
+- **Task table** `0x300E12C4`, 0x3C bytes per task: +0x04 saved SP, +0x08/+0x0C stack base/size,
+  +0x10/+0x14 message queue head/tail, +0x38 priority, +0x39 task number, +0x3A state
+  (3 = ready, 0x13 = waiting). 73 tasks.
+- Kernel: `0x208525AE`… generic "wait for message"; `0x20852C88` wait for event (bit 25);
+  `0x2085173E` another wait; `0x2085290E` send message (r0 = message id, r1 = process);
+  `0x20852A9A` semaphore release; `0x20851F0C` make task ready.
+- **Process table** `0x300E23E0` (8 bytes per process) and the firmware's `T369UVJK3.def` give
+  every process a name. Task → processes: task 2–10 GSM stack (L2M, RR, MM, CC, SMS…), 11 HKBD
+  (keyboard), 15 **MMI**, 17 HBAT/HBACK (battery/backlight), 20 HI2C, 23 FSS (file system
+  server), 36 **KVM (Java)**, 43 **HDLFC (memory-card driver)**, 45 VOLMAN (volume manager)…
+
+### How boot got unstuck this session
+1. VOLMAN waited forever on HDLFC. HDLFC is the **microSD card** driver ("flash card"), not the
+   internal flash: it read card-detect (GPIO pin 5) as low = card inserted, then waited for an SD
+   controller that isn't emulated. Fix: GPIO inputs idle high = no card.
+2. A high-priority DSP loader (`0x202C0778`) busy-waited for DSP replies, starving every other
+   task. The DSP host interface (`0x60100000` flags, `0x60100004` reply) is now answered, and the
+   code download is skipped (`DEFAULT_SKIPS` in `c/t369.c`; its callers ignore the result).
+3. A loop reading GPIO pin 8 as "event pending" overflowed and crashed the kernel; idle-high
+   inputs fixed it too.
+
+### How the screen came up (second session)
+1. MMI's blocked request was `MOBI_LCD_INVALID_REQ` (0x2340, "redraw") to process 35 (HSC = LCD
+   driver, task 11). The LCD driver locks semaphore 0x130, submits a draw (`0x205950F4`) with
+   callback `0x202B91EC` that unlocks it, and the submit failed (3) because its surfaces were null.
+2. First cause: the power-on image `/a/images/power/pwron01.ifg` couldn't be opened. No TFS4 volume
+   was mounted: TFS4's block driver calls XSR's STL (`STL_Open(0, 8)`), and the OneNAND is blank.
+   Fix: `tools/make_fat.py` builds a FAT16 image from `T369UVJK3.cfg` + `.tfs` (4230 files, 152
+   folders, VFAT long names), and the C core answers the six STL entry points from it
+   (`t369_set_disk_image`). TFS4's own FAT code then reads the real files.
+3. Second cause: the display renderer setup (`0x20593730` → `0x208623E4`) checks the module ID of
+   the display engine at `0x50220FFC` and wants 0x3600.
+4. A DSP command handshake polled `0x50505018` bit 0 forever (fatal 0xEE050F8A on timeout).
+5. The screen buffer address comes from the firmware's own screen-capture code (`MCC_LCD_DUMP`,
+   `0x2016DDC0`): `LCD_SCR_BUFFER` = `0x30306BF6`, 240×320 RGB565, 153600 bytes. LCD panel:
+   Samsung **S6D04H0** (`PROCESS_DDRVS6D04H0_EMBEDDED_TASK`); the panel transfer itself isn't
+   emulated, the buffer is read directly.
+
+### Keypad (third session)
+- Keypad driver = driver 7 (`0x201564C8`…), opened by HKBD (process 34, task 11) at `0x202B4FBA`.
+  IRQ 16, controller at `0x50507000`. The IRQ handler `0x2015641C` returns at once if `+0x08` bit 0
+  is set; otherwise it reads the 8 row registers at `+0x40 + 4·row` (pressed-column bitmask each),
+  posts the event, and writes 1 to `+0x08`. HKBD sends `HKBD_KEY_PRESSED_IND` (0x2209) to itself,
+  debounces (~8.5M clock ≈ 16M instructions), then sends `MOBI_HKBD_KEY_PRESSED_IND` (0x2204) to
+  process 0x3B. Keys held for less than the debounce time are dropped: hold ~30M steps.
+- Fix needed in the interrupt controller model: config bit 6 is **not** an enable bit (IRQ 0, 1
+  and 16 have it clear); only `INTC+0x10` enables a source.
+- Matrix map (row,col), found by pressing every position on the idle screen, dialer, main menu
+  and a list (`shots/keymap/`, `shots/menu2/`, `shots/arrows/`, `shots/down/`):
+
+  | | c0 | c1 | c2 | c3 | c4 | c5 |
+  |---|---|---|---|---|---|---|
+  | r0 | Up | Right soft | Left | OK | Right | |
+  | r1 | Left soft | | Send (call) | | Clear (back) | Down |
+  | r2 | 0 | 1 | 2 | * | # | |
+  | r3 | 3 | 4 | 5 | 6 | 9 | |
+  | r4 | 7 | 8 | | Volume down | Volume up | |
+
+  Every other position up to row 6 does nothing visible. Firmware key codes (from its key-test
+  script): digits 0x30-0x39, `*` 0x2A, `#` 0x23, clear 0x08, arrows 0xC1-0xC4, 0xD4/0xD5/0xD6,
+  0x4C7/0x4CA/0x4CB/0x4D1, camera, FLIP, and 28 QWERTY codes 0x101-0x11C (the T369 is a QWERTY
+  side-slider; its keyboard is probably behind GPIO pin 8 / `HKBD_EXPANDEDKEY_INTERRUPT_IND`).
+  End/power is the power chip's ONKEY, not the matrix.
+- CLI: `--at 2500m:key:lsoft --at 2530m:keyup:lsoft` (names `0`-`9 * # clear lsoft rsoft send ok
+  up down left right volup voldown`, or `R,C`). The home screen is up at ~2500M steps.
+
+### Fake SIM (fourth session)
+- SIM stack: SAP (process 0x14, GSM 11.11 logic) ↔ SMCPROC (0x11, smart-card driver) ↔ card
+  interface `0x50406000` (driver 0x0C, IRQ 30; activation via `+0x800`). SAP sends raw card
+  commands in `TDA_*` messages: `TDA_RESET_CARD_REQ` 0x1118, `TDA_REQ_DATA_FROM_CARD_REQ` 0x1128
+  and `TDA_SEND_DATA_TO_CARD_REQ` 0x1130 (payload `+8`: CLA INS P1 P2 P3, `+0x10`: data).
+- Without a card SMCPROC answered `TDA_ERROR_IND` and the UI showed "Insert SIM". Now
+  `on_sim_send` (`c/t369.c`) catches those three requests at the kernel send function
+  (`0x2085290E`), answers them from `c/sim.c` (a GSM 11.11 card: ICCID, IMSI 310260000000001,
+  SPN "T-Mobile", empty phone book/SMS, PIN disabled), fills SMCPROC's reply globals, frees the
+  request and runs SMCPROC's own reply builder (`0x207650F8` reset/ATR, `0x20765064` response),
+  so the reply is a normal firmware message. `TDA_INIT_REQ` still goes to the real SMCPROC.
+- `--sim-log` lists the commands; about 215 are exchanged at boot. `--no-sim` removes the card.
+
+### Slide
+GPIO pin 9 is the slide sensor: with it high (all inputs idle high) the home screen came up in
+landscape. Default inputs are now `0xFFFFFDFF` (slide closed). `--gpio ffffffff` opens it.
+
+### Display pipeline and Java (fifth session)
+- **Frame completion fixed.** The renderer arms watchdog timer `0x7E7E00` per frame. Without the
+  hardware's completion interrupt every frame timed out and the panel was re-initialised
+  (`0x2031BF20`, two busy-waits totalling 1.25 s). Now emulated:
+  - Interrupt controller with **64 sources**. Sources 32-63 are the lines of the secondary
+    controller `0x50290000` (driver 0x21): its ISR `0x205A4A68` (on IRQ 10/5) reads pending lines
+    at `+0x00`/`+0x0C` (masked by `+0x18`, read as all-enabled), acks via `+0x04`/`+0x10`, and calls
+    handler 32+k through the kernel's interrupt wrapper. Per-IRQ routine table: `0x30FA23E0`.
+  - Command sequencer ("DMA", driver 0x22, `0x502A0000`, line 8 = source 40): started by writing
+    bit 1 to `+0x00`; status `+0x10` bit 0 = done. The model completes it at once.
+  - Result: no more panel resets; boot to the home screen takes ~1.55 G steps instead of ~2.4 G.
+- **Java runs** (Holdem Demo): the VM opens the .jad/.jar, loads classes and creates its record
+  store; the game's title screen is drawn into RAM (e.g. `0x311885C0`, landscape image rotated in
+  a 240×320 buffer). **It doesn't reach the screen buffer**: game frames are composed by the
+  **2D graphics engine** `0x50220000` (source 35), not in software. The sequencer's command list
+  (`0x31F01078`) is a list of (address, value, mask) register writes and status waits that start
+  the 2D engine with a job descriptor (`+0x0C`, e.g. `0x31ACC6FC`: linked source/destination
+  descriptors, 320×240 surfaces, stride 480) and then the **LCD transfer engine** `0x50230000`
+  (`+0x14` job: panel commands 0x2A/0x2B/0x2C with data chains) which streams the result from the
+  engine's internal frame memory (`0x6027xxxx`/`0x6028xxxx`) to the S6D04H0 panel.
+  The UI's own screens are drawn in software into `LCD_SCR_BUFFER`, which is why they show.
+- New diagnostics: `--profile-from CLOCK` (CPU time per 64 KB code region), `--trace-mem-reg R`.
+
+### Next
+Emulate the sequencer's register writes and the 2D engine's job descriptors (at least the
+copy/rotate cases Java uses) so game frames reach the screen; then the power/End key, QWERTY
+keyboard, a fake network, speed (13–15 M instr/s; the boot to the idle screen takes ~2 min), then the
+Android port. The DSP is still a stand-in (no GSM/audio); I2C devices 0x68 and 0x25 never answer.
+
+## Hardware worked out so far
+| Address | What |
+|---|---|
+| `0x00000000` | flash mirror at reset; later **ITCM** (32 KB RAM, holds vectors + fast handlers) |
+| `0x1C000000` | on-chip RAM (stack during early boot) |
+| `0x20000000` | NOR flash, 128 KB blocks. BootGen at +0, main `.cla` at **+0x80000**; crash-dump area `0x21F60000–0x21FDFFFF` |
+| `0x30000000` | external PSRAM / CellularRAM, 32 MB window |
+| `0x50000000` | memory controller (chip-select banks at +0x20 steps) |
+| `0x44000000` | **Samsung OneNAND**: buffers at +0x0000/+0x0400/+0x0C00, spare RAM +0x10000, registers +0x1E000 (word 0xF000) |
+| `0x50100000` | device, IRQ 29 |
+| `0x50210000` / `0x50211000` | image/display pipeline ("GI"?): loads 32-entry tables via +0x83C (mode at +0x840) |
+| `0x50407000` | configured once at boot (0x4F, 0x10C, 0x400, 0xC5), possibly SPI |
+| `0x50220000` | NXP-convention block (power-down 0xFF4, interrupt regs 0xFD8-0xFEC, module ID 0xFFC) |
+| `0x50230000` | command/transfer engine: +0x00 start/reset, +0x14 address, +0x28 length, +0x1C status |
+| `0x50303000` | GPIO / external interrupts (IRQ 0): pin config bytes +0x00…, input levels +0x70 |
+| `0x50405000` / `0x5040F000` | **I2C masters** (IRQ 28 / 6), NXP PNX/LPC32xx register layout |
+| `0x50290000` | device, IRQ 10 |
+| `0x50302000` | **interrupt controller**: +0x00 active source ×4 (byte), +0x04 current level (7 = idle), +0x08 write 0x80 = ack, +0x10 enable mask (1 = on), +0x80+4n per-source config (bit 6 enable, low bits priority), +0x800 power/sleep |
+| `0x50403000` / `0x50404000` | **16550-style UARTs** (IRQ 23 / 22); debug output on 0x50403000 |
+| `0x50405000` | device, IRQ 28 |
+| `0x50409000` / `0x5040A000` | twin devices, IRQ 18 / 17 |
+| `0x5040F000` | device, IRQ 6 |
+| `0x50500000` | clock / PLL control |
+| `0x50501000` | timer block: free-running 16-bit counter at +0x00, wrap period at +0x0C (IRQ 20) |
+| `0x50502000` | timer, routed to FIQ (IRQ 31; FIQ handler is an empty stub) |
+| `0x50503000` | reset control; bit 2 = DSP reset |
+| `0x50504000` | system control (boot mode bits, ready handshake at +0x2C) |
+| `0x50700000` | DTCM after the firmware moves it there |
+| `0x60000000` | DSP shared memory (boot mailbox `0x90012411`; commands at +0x654) |
+| `0x60100000` | DSP host interface: +0x00 bit 0 mailbox free, bit 1 reply ready; +0x04 reply |
+
+CPU: **ARM946E-S**. Chip vendor: almost certainly **NXP** (Philips). The I2C controllers use NXP's PNX/LPC32xx register layout, peripherals use NXP's 0xFxx register convention, and the USB device descriptor uses vendor ID
+`0x04CC` (Philips/NXP Semiconductors), which points at an NXP baseband platform.
+The IRQ handler is `0x20110920`; the handler table lives at `0x30FD42A8` (8 bytes per source:
+handler, context; the context's second word is the device base address).
+
+## C core (`c/`) — use this for long runs
+`c/t369.c` + `c/t369.h` are a C port of `emu.py`'s core: same device models, same report. They're
+about **30x faster** (~16M emulated instructions/s; 500M instructions in 30 s instead of ~15 min)
+and are written to be embedded in the Android app later (no globals, no console I/O in the core).
+It reproduces the Python runs exactly (same interrupts, errors, I2C traffic and final state).
+
+Build: `c\build.bat` (MSVC Build Tools 2026, links Unicorn 2.1.4 statically from
+`third_party/unicorn`, so `t369emu.exe` needs no DLL). Run it with the real `C:\Windows\System32\cmd.exe`
+(on this PC a bare `cmd` resolves to an msys2 script) from a path without spaces (`subst M: ...`).
+
+Build the file system image once (it's served as drive `/a/`; found automatically at `disk/tfs_a.img`):
+```
+py -I tools\make_fat.py <fw>\T369UVJK3.cfg <fw>\T369UVJK3.tfs disk\tfs_a.img 64
+```
+(`<fw>` = the firmware folder; pass it to the emulator with `--fw <fw>`.)
+Boot to the idle screen and save screenshots:
+```
+c\t369emu.exe --steps 2500m --shot-every 50m --shot-prefix boot --shot final.bmp
+```
+Other commands:
+```
+c\t369emu.exe --steps 500m                  # full report (same sections as emu.py)
+c\t369emu.exe --steps 300m --pmu 01=80       # preset a power-chip register at power-on
+c\t369emu.exe --at 150m:pmu:01=80 --at 150m:irq:0   # change things mid-run (experiments)
+c\t369emu.exe --pmu-log --i2c-log --faults   # extra logs; --log FILE dumps register accesses
+c\t369emu.exe --keep-fatal --stop-on-restart # let fatal errors reset the phone; stop at reset
+c\t369emu.exe --tasks                        # RTOS tasks + call chains where each is blocked
+c\t369emu.exe --trace 2085290e --trace-match 6b   # log calls (args, caller, return); filter by r0/r1
+c\t369emu.exe --trace 20868b78 --trace-min-r1 4000 # ... or by r1 >= value (e.g. big memsets)
+c\t369emu.exe --blocks 20696000:20698000     # which code in a range ran, and how often
+c\t369emu.exe --regs-from 20590000:205a0000  # registers first touched by code in a range
+c\t369emu.exe --page 4401e000 --dump 300e12c4:3c0   # one device's registers; hex-dump memory
+c\t369emu.exe --gpio ffffffdf                # GPIO inputs (here: microSD card inserted)
+c\t369emu.exe --skip 202c0778                # make a firmware function return at once
+c\t369emu.exe --path 20593730                # every block run during one call, with r0-r2 (why did it fail?)
+c\t369emu.exe --watch 306d47c0:40            # who writes this memory, when, and what value
+c\t369emu.exe --no-disk                      # boot without the file system image
+c\t369emu.exe --steps 1700m --at 1510m:key:5 --at 1540m:keyup:5 --shot k.bmp   # press 5 at the idle screen
+c\t369emu.exe --trace 2085290e --trace-from 800m   # trace only after boot (clock units)
+```
+`find_fb.py` scans a RAM dump for frame-buffer-like data (it was only partly useful; the real
+screen buffer address came from the firmware's screen-capture code).
+`c/sweep.sh` boots once per single power-chip status bit and summarises each run.
+The Python harness and probe scripts are still useful for one-off investigations (they're
+easier to hack), but new device models should go into both, or only into C from now on.
+
+## Running (Python harness)
+```
+cd t369-emu
+.venv\Scripts\python.exe emu.py --steps 100000000 --log trace.txt   # full report + register log
+.venv\Scripts\python.exe probe_fatal.py 150000000                   # every firmware fatal error, with caller
+.venv\Scripts\python.exe probe_restart.py                            # stop at first jump to address 0
+.venv\Scripts\python.exe probe_irqtable.py [steps]                   # IRQ handlers + devices
+.venv\Scripts\python.exe probe_pmu.py [steps] [reg=val ...]           # power-chip I2C traffic, optional preset values
+.venv\Scripts\python.exe probe_dev.py <page> ... --steps N            # chronological accesses to devices
+.venv\Scripts\python.exe probe_powerkey.py [steps] [bits]             # experiment: fake a power-chip interrupt
+.venv\Scripts\python.exe probe_window.py <func> [calls] [steps]      # register accesses inside a function
+.venv\Scripts\python.exe probe_calls.py <func> [steps]               # code path inside one call
+.venv\Scripts\python.exe tools_dis.py <file> <base> <offset> <count> [t]   # disassemble (t = Thumb)
+```
+`emu.py` reports the stop reason, debug UART text, flash activity, the hottest code blocks
+(polling loops), which hardware pages were touched, and per-register access counts.
+
+## Path to Android
+The harness is Python + Unicorn so the hardware can be explored quickly. Once the devices are
+understood, the plan is: rewrite the device models in C/C++ around Unicorn (or a smaller ARM
+core), build them with the NDK as part of an Android app, draw the emulated LCD framebuffer to a
+`SurfaceView`, map the on-screen keypad to the keypad controller, and fake the GSM radio so the OS
+doesn't wait forever for the network. Reaching the T369 home screen still needs interrupts,
+timers, the power key, the LCD controller and keypad, plus whatever the UI waits for.

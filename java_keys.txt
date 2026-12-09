@@ -1,0 +1,1 @@
+--at 2500m:key:lsoft --at 2530m:keyup:lsoft --at 2620m:key:right --at 2650m:keyup:right --at 2720m:key:right --at 2750m:keyup:right --at 2850m:key:ok --at 2880m:keyup:ok --at 2980m:key:3 --at 3010m:keyup:3 --at 3300m:key:up --at 3330m:keyup:up --at 3500m:key:ok --at 3530m:keyup:ok --at 3800m:key:ok --at 3830m:keyup:ok

@@ -1,0 +1,1368 @@
+/* T369 emulator core: C port of ../emu.py. See t369.h and ../README.md. */
+#define _CRT_SECURE_NO_WARNINGS
+#include "t369.h"
+#include "sim.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unicorn/unicorn.h>
+
+#ifdef _WIN32
+#include <malloc.h>
+#define aligned_alloc_4k(n) _aligned_malloc((n), 4096)
+#define aligned_free_4k(p) _aligned_free(p)
+#else
+static void *aligned_alloc_4k(size_t n) { void *p = NULL; return posix_memalign(&p, 4096, n) ? NULL : p; }
+#define aligned_free_4k(p) free(p)
+#endif
+
+#define FLASH_BASE   0x20000000u
+#define FLASH_SIZE   (32u << 20)
+#define MAIN_OFFSET  0x80000u       /* main .cla offset 0 = flash 0x20080000 (vectors) */
+#define RAM_BASE     0x30000000u
+#define RAM_SIZE     (32u << 20)
+#define PAGE         0x1000u
+#define ITCM_SIZE    0x8000u
+#define TCM_SIZE_REG ((6u << 18) | (7u << 6))   /* 32 KB ITCM, 64 KB DTCM */
+#define FATAL_HANDLER 0x200A4314u
+#define INTC         0x50302000u
+#define MAX_PAGES    256
+#define LOG_CAP      300000
+#define RECENT_CAP   4096
+#define BLOCK_HASH   (1u << 21)
+
+static bool is_mmio(uint32_t a) { return (a >= 0x40000000u && a < 0x60000000u) || a >= 0x80000000u; }
+
+/* ------------------------------------------------------------------------------------------- */
+typedef struct periph_page {
+    struct t369 *emu;
+    uint32_t base;
+    uint32_t val[PAGE / 4];          /* stored value per 32-bit register (by word offset) */
+    uint32_t val_sub[PAGE];          /* stored value for byte/halfword-offset accesses */
+    uint32_t nread[PAGE], nwrite[PAGE];
+    uint32_t pc_read[PAGE], pc_write[PAGE];
+} periph_page;
+
+typedef struct { uint64_t clock; uint32_t pc, addr, val; uint8_t size; char kind; } access_rec;
+typedef struct { uint32_t addr; uint64_t count; } block_ent;
+
+typedef struct {
+    uint8_t regs[256];
+    uint8_t ptr;
+    bool first;
+} regfile_slave;
+
+typedef struct {
+    struct t369 *emu;
+    uint32_t base;
+    int irq;
+    regfile_slave *slaves[128];
+    uint8_t rx[64]; int rx_head, rx_len;
+    regfile_slave *active; bool active_set;
+    bool reading, tdi, nai;
+    t369_i2c_txn *txn; size_t ntxn, captxn;
+} i2c_bus;
+
+struct t369 {
+    uc_engine *uc;
+    uint8_t *flash;
+    uint32_t boot_len, main_len;
+
+    periph_page *pages[MAX_PAGES]; int npages;
+    uint32_t ram_pages[512]; int nram;
+    uint32_t tcm_pages[64]; int ntcm;
+    bool itcm_on;
+    uint32_t tcm_regions[2];
+
+    uint64_t clock, steps_done, timer_wraps;
+    bool irq_wanted, stop_on_restart, suppress_fatal;
+    const char *stop_reason; char stop_buf[160];
+    uint64_t irqs_taken;
+
+    /* interrupt controller */
+    uint64_t pending;               /* 64 sources: 0-31 enabled by INTC+0x10, 32-63 always enabled */
+    int in_service[32]; int n_in_service;
+    uint64_t raised[64], delivered[64];
+    /* display engine 0x50220000 (source 35) and its command DMA 0x502A0000 (source 40) */
+    uint32_t de_status, dma_status; uint64_t de_due, dma_due;
+    uint32_t sub_pending;
+    uint64_t prof_from; uint32_t *prof;   /* block counts per 64 KB region from clock prof_from */           /* secondary interrupt controller 0x50290000: line k = handler 32+k */
+
+    /* devices */
+    i2c_bus i2c[2];
+    regfile_slave pmu;
+    t369_pmu_access *pmu_log; size_t npmu, cappmu;
+    char *uart[2]; size_t nuart[2];
+    uint32_t dsp_reset_level; uint64_t dsp_boots;
+
+    /* Samsung OneNAND at 0x44000000 (holds the TFS file system) */
+    uint8_t *nand_main, *nand_spare;           /* NAND array: main 2 KB/page, spare 64 B/page */
+    uint8_t nbuf_main[0x1400], nbuf_spare[0xA0]; /* BootRAM + DataRAM0/1, and their spare areas */
+    uint16_t nreg[0x1000];                       /* registers 0xF000-0xFFFF (word addresses) */
+    uint64_t nand_cmds[256];
+    bool trace_filter; uint32_t trace_match; uint32_t trace_min_r1; uint64_t trace_from; uint32_t trace_mem; int trace_mem_reg;
+    bool kp_event;         /* keypad: new scan result not yet read (0x50507008 bit 0 reads 0) */
+    uint8_t keys[8];       /* keypad matrix: keys[row] = pressed-column bitmask (0x50308040 + 4*row) */
+    uint32_t gpio_in;      /* GPIO input levels (0x50303070); bit 5 = microSD card-detect, low = card in */
+
+    /* NOR flash command model */
+    struct { uint32_t addr; uint8_t old[8]; int size; } restore[64]; int nrestore;
+    uint32_t pending_erase[32]; int nerase;
+    uint16_t cycle[6]; int ncycle;
+    bool program_next, buffer_count_next; uint32_t buffer_left;
+    uc_hook read_hooks[2]; bool read_hook_on;
+    uint64_t erases, programs, cmd_buffer, cmd_erase, cmd_other;
+
+    /* CP15 patch sites */
+    struct { uint32_t addr; int rd; } cp15_sites[16]; int ncp15;
+    struct { uint32_t addr; int rd, which; bool is_read; } tcm_sites[32]; int ntcmsites;
+
+    /* semihosting / exceptions */
+    uint64_t semihost[32], swis;
+    char console[4096]; size_t nconsole;
+
+    /* diagnostics */
+    t369_fault *faults; size_t nfaults, capfaults;
+    access_rec *log; size_t log_pos, log_len;
+    uint32_t recent[RECENT_CAP]; size_t recent_pos;
+    block_ent *blocks;
+    uint64_t restarts;
+    /* user file system (TFS4 drive /a/) served from a FAT image in place of XSR STL vol 0 part 8 */
+    uint8_t *disk; uint32_t disk_sectors; uint64_t disk_reads, disk_writes, disk_opens;
+    /* fake SIM card answering the SIM access process (SAP) in place of the card driver (SMCPROC) */
+    sim_card *sim; uint32_t sim_lr, sim_builder;
+    struct { uint8_t hdr[5]; uint16_t sw; } sim_log[64]; size_t nsim_log;
+    /* path recorder: blocks executed during one call of path_fn (diagnostics) */
+    uint32_t path_fn, path_ret, path_sp; int path_state;   /* 0 idle, 1 recording, 2 done */
+    struct { uint32_t addr, r0, r1, r2; } *path; size_t npath;
+};
+
+static const int RD_REGS[13] = {UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R4,
+                                UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7, UC_ARM_REG_R8, UC_ARM_REG_R9,
+                                UC_ARM_REG_R10, UC_ARM_REG_R11, UC_ARM_REG_R12};
+
+static uint32_t rreg(t369 *e, int r) { uint32_t v = 0; uc_reg_read(e->uc, r, &v); return v; }
+static void wreg(t369 *e, int r, uint32_t v) { uc_reg_write(e->uc, r, &v); }
+static uint32_t pc_of(t369 *e) { return rreg(e, UC_ARM_REG_PC); }
+
+static void *grow(void *p, size_t *cap, size_t n, size_t elem) {
+    if (n < *cap) return p;
+    size_t nc = *cap ? *cap * 2 : 256;
+    void *q = realloc(p, nc * elem);
+    if (!q) return p;
+    *cap = nc;
+    return q;
+}
+
+/* ---------------------------------- peripheral register file -------------------------------- */
+static periph_page *find_page(const t369 *e, uint32_t base) {
+    for (int i = 0; i < e->npages; i++)
+        if (e->pages[i]->base == base) return e->pages[i];
+    return NULL;
+}
+
+uint32_t t369_periph_value(const t369 *e, uint32_t addr) {
+    periph_page *p = find_page(e, addr & ~(PAGE - 1));
+    if (!p) return 0;
+    uint32_t off = addr & (PAGE - 1);
+    return (off & 3) ? p->val_sub[off] : p->val[off >> 2];
+}
+static uint32_t stored(t369 *e, uint32_t addr) { return t369_periph_value(e, addr); }
+static void set_stored(t369 *e, uint32_t addr, uint32_t v) {
+    periph_page *p = find_page(e, addr & ~(PAGE - 1));
+    if (!p) return;
+    uint32_t off = addr & (PAGE - 1);
+    if (off & 3) p->val_sub[off] = v; else p->val[off >> 2] = v;
+}
+
+static void note(t369 *e, periph_page *p, uint32_t off, char kind, unsigned size, uint32_t val) {
+    uint32_t pc = pc_of(e);
+    if (kind == 'r') { if (!p->nread[off]++) p->pc_read[off] = pc; }
+    else             { if (!p->nwrite[off]++) p->pc_write[off] = pc; }
+    access_rec *r = &e->log[e->log_pos];
+    r->clock = e->clock; r->pc = pc; r->addr = p->base + off; r->val = val; r->size = (uint8_t)size; r->kind = kind;
+    e->log_pos = (e->log_pos + 1) % LOG_CAP;
+    if (e->log_len < LOG_CAP) e->log_len++;
+}
+
+/* --------------------------------------- interrupt controller ------------------------------- */
+static uint32_t intc_cfg(t369 *e, int n) { return stored(e, INTC + 0x80 + 4 * n); }
+static bool i2c_line(i2c_bus *b);
+
+static uint64_t active_lines(t369 *e) {
+    uint64_t lines = e->pending;
+    for (int i = 0; i < 2; i++)
+        if (i2c_line(&e->i2c[i])) lines |= 1ull << e->i2c[i].irq;
+    return lines;
+}
+/* Sources 0-31 are enabled by INTC+0x10; the firmware's enable function ignores sources >= 32
+ * (display engine 35, DMA 40, ...), which therefore are always enabled. */
+static uint64_t enabled_lines(t369 *e) {
+    return active_lines(e) & (0xFFFFFFFF00000000ull | stored(e, INTC + 0x10));
+}
+static int intc_best(t369 *e) {
+    uint64_t lines = enabled_lines(e);
+    int best = -1; uint32_t bestp = 99;
+    for (int n = 63; n >= 0; n--) {            /* ties go to the higher source number */
+        if (!(lines >> n & 1)) continue;          /* enable = INTC+0x10 only (cfg bit 6 is not an enable) */
+        uint32_t pr = intc_cfg(e, n) & 7;
+        if (pr < bestp) { bestp = pr; best = n; }
+    }
+    return best;
+}
+static bool irq_line(t369 *e) {
+    if (e->n_in_service) return false;
+    if (!enabled_lines(e)) return false;
+    return intc_best(e) >= 0;
+}
+void t369_raise_irq(t369 *e, int n) { if (n < 0 || n > 63) return; e->pending |= 1ull << n; e->raised[n]++; }
+
+/* ----------------------------------------------- I2C ---------------------------------------- */
+static uint32_t i2c_status(i2c_bus *b) {
+    uint32_t s = 0x800;
+    if (b->tdi) s |= 1;
+    if (b->nai) s |= 4;
+    if (b->active_set) s |= 0x28;
+    if (!b->rx_len) s |= 0x200;
+    return s;
+}
+static bool i2c_line(i2c_bus *b) {
+    uint32_t ctrl = stored(b->emu, b->base + 8), s = i2c_status(b);
+    return ((s & 1) && (ctrl & 1)) || ((s & 4) && (ctrl & 4)) || ((s & 8) && (ctrl & 8)) ||
+           (b->rx_len && (ctrl & 0x40)) || (b->rx_len >= 4 && (ctrl & 0x20));
+}
+static void pmu_logged(t369 *e, char rw, uint8_t reg, uint8_t v) {
+    e->pmu_log = grow(e->pmu_log, &e->cappmu, e->npmu, sizeof *e->pmu_log);
+    if (e->npmu < e->cappmu) e->pmu_log[e->npmu++] = (t369_pmu_access){e->clock, rw, reg, v};
+}
+static void slave_write(t369 *e, regfile_slave *s, uint8_t b) {
+    if (s->first) { s->ptr = b; s->first = false; return; }
+    s->regs[s->ptr] = b;
+    if (s == &e->pmu) pmu_logged(e, 'w', s->ptr, b);
+    s->ptr++;
+}
+static uint8_t slave_read(t369 *e, regfile_slave *s) {
+    uint8_t v = s->regs[s->ptr];
+    if (s == &e->pmu) pmu_logged(e, 'r', s->ptr, v);
+    s->ptr++;
+    return v;
+}
+static void i2c_tx(i2c_bus *b, uint32_t w) {
+    t369 *e = b->emu;
+    uint8_t byte = w & 0xFF;
+    if (w & 0x100) {
+        uint8_t addr = byte >> 1, rd = byte & 1;
+        b->active = b->slaves[addr & 0x7F];
+        b->active_set = b->active != NULL;
+        b->reading = rd;
+        b->nai = b->active == NULL;
+        b->tdi = false;
+        b->txn = grow(b->txn, &b->captxn, b->ntxn, sizeof *b->txn);
+        if (b->ntxn < b->captxn) b->txn[b->ntxn++] = (t369_i2c_txn){e->clock, addr, rd ? 'R' : 'W', 0, {0}};
+        if (b->active) b->active->first = !rd;
+    } else if (b->active) {
+        t369_i2c_txn *t = b->ntxn ? &b->txn[b->ntxn - 1] : NULL;
+        uint8_t v;
+        if (b->reading) {
+            v = slave_read(e, b->active);
+            if (b->rx_len < 64) { b->rx[(b->rx_head + b->rx_len) % 64] = v; b->rx_len++; }
+        } else {
+            v = byte;
+            slave_write(e, b->active, byte);
+        }
+        if (t && t->n < sizeof t->data) t->data[t->n++] = v;
+    }
+    if (w & 0x200) { b->active = NULL; b->active_set = false; b->tdi = true; }
+    else if (b->nai) { b->active = NULL; b->active_set = false; b->tdi = true; }
+}
+
+/* ----------------------------------------- device read/write -------------------------------- */
+static uint32_t dev_read(t369 *e, uint32_t a, uint32_t v) {
+    switch (a) {
+    case 0x50501000: return (uint32_t)(e->clock / 4) & 0xFFFF;          /* free-running timer */
+    case 0x5050100C: return 0x4000;                                       /* timer wrap period /4 */
+    case 0x50403014: case 0x50404014: return 0x60;                        /* UART LSR: TX empty */
+    case 0x5050402C: return v | 0x800;                                    /* sysctl ready handshake */
+    case 0x50500000: case 0x50500014: return v | 0x10000;                 /* clock/PLL ready */
+    case 0x50500004: return v | ((v & 0x10000) ? 0x02000000 : 0);
+    case 0x50230000: return v & ~2u;                                      /* self-clearing reset */
+    case 0x5023001C: return 1;                                            /* transfer done */
+    case 0x50303070: return e->gpio_in;
+    /* keypad scanner (driver 7, IRQ 16): 8 row registers of pressed-column bits. The driver
+     * (0x2015641C) accepts one row + one column and computes key index row*8 + col. */
+    case 0x50308040: case 0x50308044: case 0x50308048: case 0x5030804C:
+    case 0x50308050: case 0x50308054: case 0x50308058: case 0x5030805C:
+        return e->keys[(a - 0x50308040) / 4];
+    /* keypad controller 0x50507000 (IRQ 16): +0x08 bit 0 = 1 "no new data"; the IRQ handler
+     * (0x2015641C) skips when it's set, otherwise scans the rows and writes 1 to acknowledge. */
+    case 0x50507008:
+        if (e->kp_event) { e->kp_event = false; return v & ~1u; }
+        return v | 1;
+    case 0x50507040: case 0x50507044: case 0x50507048: case 0x5050704C:
+    case 0x50507050: case 0x50507054: case 0x50507058: case 0x5050705C:
+        return e->keys[(a - 0x50507040) / 4];                                   /* GPIO input levels */
+    /* 0x50505018 bit 0: "peer ready" status (read-only). Polled with a 10000-try timeout after
+     * each DSP command at 0x202BB5EC (fatal 0xEE050F8A on timeout); the idle loop reads it too. */
+    case 0x50505018: return v | 1;
+    /* 0x50220000: graphics/display engine (driver 0x1E). Its NXP-style module ID register must
+     * read 0x3600, or the display renderer setup (0x208623E4) fails and no surface is created. */
+    case 0x50220FFC: return 0x3600;
+    /* DSP host interface (stand-in DSP): bit 0 = mailbox free, bit 1 = reply ready; the ARM sends
+     * command 0x0B through 0x60000654 and expects reply 0x307 (DSP version?) at 0x60100004. */
+    case 0x60100000: return v | 3;
+    case 0x60100004:
+        /* DSP code download (0x202C0F20): each block's reply must equal table[r5], with the table
+         * pointer at [sp+0x18]. With no real DSP, answer what the firmware expects. */
+        if ((pc_of(e) & ~1u) == 0x202C0F20) {
+            uint32_t sp = rreg(e, UC_ARM_REG_SP), tbl = 0, idx = rreg(e, UC_ARM_REG_R5);
+            uint16_t want = 0;
+            uc_mem_read(e->uc, sp + 0x18, &tbl, 4);
+            uc_mem_read(e->uc, tbl + idx * 2, &want, 2);
+            return want;
+        }
+        return 0x0307;                                    /* version reply to command 0x0B */
+    case INTC + 0x00: {                                                   /* vector = source*4 */
+        int n = intc_best(e);
+        if (n < 0) return 0;
+        e->pending &= ~(1ull << n);
+        if (e->n_in_service < 32) e->in_service[e->n_in_service++] = n;
+        e->delivered[n]++;
+        return (uint32_t)n * 4;
+    }
+    case INTC + 0x04:
+        return (v & ~7u) | (e->n_in_service ? (intc_cfg(e, e->in_service[e->n_in_service - 1]) & 7) : 7);
+    case INTC + 0x1C: return 0;
+    /* display engine (driver 0x1E): NXP-style interrupt status at 0xFE0 (ISR 0x205A45FC: bit 1 =
+     * job done -> callback 0x65; cleared by writing the bits to 0xFE8) */
+    case 0x50220FE0: return e->de_status;
+    case 0x502A0010: return e->dma_status;
+    /* secondary interrupt controller (driver 0x21; ISR 0x205A4A68 on IRQ 10 and 5): pending lines at
+     * +0x00 (IRQ 10) / +0x0C (IRQ 5), ANDed with +0x18 (read as all enabled); each set bit k is
+     * dispatched to handler 32+k (display engine = line 3, command DMA = line 8). */
+    case 0x50290000: case 0x5029000C: return e->sub_pending;
+    case 0x50290018: return 0xFFFFFFFFu;    /* command DMA (driver 0x22) status: bit 0 = done (ISR 0x20149560) */
+    }
+    for (int i = 0; i < 2; i++) {
+        i2c_bus *b = &e->i2c[i];
+        if (a == b->base) {
+            if (!b->rx_len) return 0;
+            uint8_t x = b->rx[b->rx_head]; b->rx_head = (b->rx_head + 1) % 64; b->rx_len--;
+            return x;
+        }
+        if (a == b->base + 4) return i2c_status(b);
+    }
+    return v;
+}
+
+static void dev_write(t369 *e, uint32_t a, uint32_t v) {
+    if (a == 0x50403000 || a == 0x50404000) {                             /* UART data */
+        int u = a == 0x50404000;
+        if (stored(e, a + 0x0C) & 0x80) return;                           /* DLAB: divisor */
+        char *q = realloc(e->uart[u], e->nuart[u] + 2);
+        if (q) { e->uart[u] = q; q[e->nuart[u]++] = (char)v; q[e->nuart[u]] = 0; }
+        return;
+    }
+    if (a == INTC + 0x08) { if ((v & 0x80) && e->n_in_service) e->n_in_service--; return; }
+    /* Frame completion: without these interrupts every frame ended by a watchdog timeout
+     * (timer 0x7E7E00) followed by a 1.25 s panel re-initialisation. */
+    if (a == 0x50290004 || a == 0x50290010) { e->sub_pending &= ~v; return; }    /* acknowledge lines */
+    if (a == 0x50220000 && (v & 1)) { e->de_due = e->clock + 2000; return; }        /* engine start */
+    if (a == 0x50220FE8) { e->de_status &= ~v; return; }                            /* clear status */
+    if (a == 0x502A0000 && (v & 2)) { e->dma_status = 0; e->dma_due = e->clock + 1000; return; }  /* DMA start */
+    if (a == 0x50503000) {                                                /* DSP reset line */
+        uint32_t prev = e->dsp_reset_level;
+        e->dsp_reset_level = v & 4;
+        if (!prev && (v & 4)) {
+            uint32_t booted = 0x0000D5B0;                                 /* stand-in DSP reply */
+            uc_mem_write(e->uc, 0x60000000, &booted, 4);
+            e->dsp_boots++;
+        }
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        i2c_bus *b = &e->i2c[i];
+        if (a == b->base) { i2c_tx(b, v); return; }
+        if (a == b->base + 4) { if (v & 1) b->tdi = false; if (v & 4) b->nai = false; return; }
+        if (a == b->base + 8 && (v & 0x100)) {                            /* I2C reset */
+            b->rx_len = 0; b->active = NULL; b->active_set = false; b->tdi = b->nai = false;
+            set_stored(e, a, v & ~0x100u);
+            return;
+        }
+    }
+}
+
+/* ------------------------------------------- OneNAND ---------------------------------------
+ * Samsung OneNAND, 1 Gbit: 1024 blocks x 64 pages x (2 KB main + 64 B spare), starts erased.
+ * Byte offsets from 0x44000000: 0x0000 BootRAM (2 sectors), 0x0400 DataRAM0, 0x0C00 DataRAM1
+ * (4 sectors of 512 B each); spare RAM 0x10000 (Boot), 0x10020 (Data0), 0x10060 (Data1),
+ * 16 B per sector; registers at 0x1E000 + 2 * (reg - 0xF000). */
+#define NAND_BASE   0x44000000u
+#define NAND_END    0x44020000u
+#define NAND_BLOCKS 1024u
+#define NAND_PAGES  64u
+#define NAND_PAGESZ 2048u
+#define NAND_SPARESZ 64u
+
+static void nand_buf_sector(uint32_t bsa, uint32_t i, uint32_t *main_off, uint32_t *spare_off) {
+    uint32_t s = (bsa & 3) + i;               /* sector index within the chosen buffer */
+    if (bsa >= 0xC)      { *main_off = 0x0C00 + (s & 3) * 0x200; *spare_off = 0x60 + (s & 3) * 0x10; }
+    else if (bsa >= 0x8) { *main_off = 0x0400 + (s & 3) * 0x200; *spare_off = 0x20 + (s & 3) * 0x10; }
+    else                 { *main_off = 0x0000 + (s & 1) * 0x200; *spare_off = 0x00 + (s & 1) * 0x10; }
+}
+
+static void nand_command(t369 *e, uint16_t cmd) {
+    uint16_t *r = e->nreg;
+    uint32_t block = r[0x100] & 0x3FF, page = (r[0x107] >> 2) & 0x3F, fsa = r[0x107] & 3;
+    uint32_t bsa = (r[0x200] >> 8) & 0xF, bsc = r[0x200] & 3; if (!bsc) bsc = 4;
+    uint16_t done = 0x8000;
+    e->nand_cmds[cmd & 0xFF]++;
+    if (block >= NAND_BLOCKS) block %= NAND_BLOCKS;
+    uint64_t pg = (uint64_t)block * NAND_PAGES + page;
+    switch (cmd) {
+    case 0x0000: case 0x0013:                                   /* load data (+spare) / load spare */
+        for (uint32_t i = 0; i < bsc; i++) {
+            uint32_t mo, so, sec = (fsa + i) & 3;
+            nand_buf_sector(bsa, i, &mo, &so);
+            if (cmd == 0x0000) memcpy(e->nbuf_main + mo, e->nand_main + pg * NAND_PAGESZ + sec * 512, 512);
+            memcpy(e->nbuf_spare + so, e->nand_spare + pg * NAND_SPARESZ + sec * 16, 16);
+        }
+        done |= 0x80;
+        break;
+    case 0x0080: case 0x001A:                                   /* program data (+spare) / spare */
+        for (uint32_t i = 0; i < bsc; i++) {
+            uint32_t mo, so, sec = (fsa + i) & 3;
+            nand_buf_sector(bsa, i, &mo, &so);
+            if (cmd == 0x0080) {
+                uint8_t *dst = e->nand_main + pg * NAND_PAGESZ + sec * 512;
+                for (int k = 0; k < 512; k++) dst[k] &= e->nbuf_main[mo + k];   /* NAND: 1 -> 0 only */
+            }
+            uint8_t *sp = e->nand_spare + pg * NAND_SPARESZ + sec * 16;
+            for (int k = 0; k < 16; k++) sp[k] &= e->nbuf_spare[so + k];
+        }
+        done |= 0x40;
+        break;
+    case 0x0094: case 0x0095:                                   /* block erase */
+        memset(e->nand_main + (uint64_t)block * NAND_PAGES * NAND_PAGESZ, 0xFF, NAND_PAGES * NAND_PAGESZ);
+        memset(e->nand_spare + (uint64_t)block * NAND_PAGES * NAND_SPARESZ, 0xFF, NAND_PAGES * NAND_SPARESZ);
+        done |= 0x20;
+        break;
+    case 0x00F0: case 0x00F3:                                   /* reset NAND core / OneNAND */
+        done |= 0x10;
+        break;
+    default:                                                    /* lock/unlock, erase verify, OTP... */
+        break;
+    }
+    r[0x240] = 0;                                               /* controller status: idle, no error */
+    r[0x241] = done;                                            /* interrupt status */
+}
+
+static uint32_t nand_read(t369 *e, uint32_t off, unsigned size) {
+    uint32_t v = 0;
+    if (off < sizeof e->nbuf_main) { memcpy(&v, e->nbuf_main + off, size <= 4 ? size : 4); return v; }
+    if (off >= 0x10000 && off < 0x10000 + sizeof e->nbuf_spare) { memcpy(&v, e->nbuf_spare + off - 0x10000, size); return v; }
+    if (off >= 0x1E000) {
+        uint32_t idx = (off - 0x1E000) / 2;
+        v = e->nreg[idx & 0xFFF];
+        if (size == 4) v |= (uint32_t)e->nreg[(idx + 1) & 0xFFF] << 16;
+        return v;
+    }
+    return 0xFFFFFFFFu;
+}
+
+static void nand_write(t369 *e, uint32_t off, unsigned size, uint32_t v) {
+    if (off < sizeof e->nbuf_main) { memcpy(e->nbuf_main + off, &v, size); return; }
+    if (off >= 0x10000 && off < 0x10000 + sizeof e->nbuf_spare) { memcpy(e->nbuf_spare + off - 0x10000, &v, size); return; }
+    if (off >= 0x1E000) {
+        uint32_t idx = (off - 0x1E000) / 2;
+        uint16_t lo = (uint16_t)v;
+        switch (idx) {
+        case 0x000: case 0x001: case 0x002: case 0x003: case 0x004: case 0x005: case 0x006:
+            break;                                              /* ID / geometry registers: read-only */
+        case 0x220: e->nreg[idx] = lo; nand_command(e, lo); break;
+        default: e->nreg[idx & 0xFFF] = lo;
+        }
+        if (size == 4 && idx + 1 != 0x220) e->nreg[(idx + 1) & 0xFFF] = (uint16_t)(v >> 16);
+    }
+}
+
+static void nand_init(t369 *e) {
+    memset(e->nand_main, 0xFF, (size_t)NAND_BLOCKS * NAND_PAGES * NAND_PAGESZ);
+    memset(e->nand_spare, 0xFF, (size_t)NAND_BLOCKS * NAND_PAGES * NAND_SPARESZ);
+    memset(e->nbuf_main, 0xFF, sizeof e->nbuf_main);
+    memset(e->nbuf_spare, 0xFF, sizeof e->nbuf_spare);
+    e->nreg[0x000] = 0x00EC;      /* manufacturer: Samsung */
+    e->nreg[0x001] = 0x0030;      /* device: 1 Gbit (density 3), 1.8 V */
+    e->nreg[0x002] = 0x0013;      /* version */
+    e->nreg[0x003] = 0x0800;      /* data buffer size (bytes) */
+    e->nreg[0x004] = 0x0200;      /* boot buffer size */
+    e->nreg[0x005] = 0x0201;      /* 2 data buffers, 1 boot buffer */
+    e->nreg[0x006] = 0x0000;      /* technology: SLC */
+    e->nreg[0x24E] = 0x0004;      /* write protection status: unlocked */
+    e->nreg[0x241] = 0x8000;      /* interrupt status: ready */
+}
+
+static uint64_t mmio_read(uc_engine *uc, uint64_t offset, unsigned size, void *ud) {
+    (void)uc;
+    periph_page *p = ud;
+    t369 *e = p->emu;
+    uint32_t off = (uint32_t)offset, a = p->base + off;
+    uint32_t v = (a >= NAND_BASE && a < NAND_END) ? nand_read(e, a - NAND_BASE, size) : dev_read(e, a, stored(e, a));
+    note(e, p, off, 'r', size, v);
+    return size >= 4 ? v : (v & ((1u << (8 * size)) - 1));
+}
+static void mmio_write(uc_engine *uc, uint64_t offset, unsigned size, uint64_t value, void *ud) {
+    (void)uc;
+    periph_page *p = ud;
+    t369 *e = p->emu;
+    uint32_t off = (uint32_t)offset, a = p->base + off;
+    set_stored(e, a, (uint32_t)value);
+    note(e, p, off, 'w', size, (uint32_t)value);
+    if (a >= NAND_BASE && a < NAND_END) nand_write(e, a - NAND_BASE, size, (uint32_t)value);
+    else dev_write(e, a, (uint32_t)value);
+}
+static periph_page *map_mmio_page(t369 *e, uint32_t addr) {
+    uint32_t base = addr & ~(PAGE - 1);
+    periph_page *p = find_page(e, base);
+    if (p || e->npages >= MAX_PAGES) return p;
+    p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    p->emu = e; p->base = base;
+    if (uc_mmio_map(e->uc, base, PAGE, mmio_read, p, mmio_write, p) != UC_ERR_OK) { free(p); return NULL; }
+    e->pages[e->npages++] = p;
+    return p;
+}
+
+/* ------------------------------------------- NOR flash ------------------------------------- */
+static void nor_on_read(uc_engine *uc, uc_mem_type t, uint64_t addr, int size, int64_t value, void *ud);
+static void nor_arm_read_hook(t369 *e) {
+    if (e->read_hook_on) return;
+    uc_hook_add(e->uc, &e->read_hooks[0], UC_HOOK_MEM_READ, nor_on_read, e, 0x8000, FLASH_SIZE - 1);
+    uc_hook_add(e->uc, &e->read_hooks[1], UC_HOOK_MEM_READ, nor_on_read, e, FLASH_BASE, FLASH_BASE + FLASH_SIZE - 1);
+    e->read_hook_on = true;
+}
+static void nor_drop_restore(t369 *e, uint32_t addr, int size) {
+    int k = 0;
+    for (int i = 0; i < e->nrestore; i++) {
+        uint32_t a = e->restore[i].addr; int n = e->restore[i].size;
+        if (a + n <= addr || a >= addr + (uint32_t)size) e->restore[k++] = e->restore[i];
+    }
+    e->nrestore = k;
+}
+static void nor_push_cycle(t369 *e, uint16_t v) {
+    if (e->ncycle == 6) { memmove(e->cycle, e->cycle + 1, 5 * sizeof e->cycle[0]); e->ncycle = 5; }
+    e->cycle[e->ncycle++] = v;
+}
+static bool nor_seq(t369 *e, const uint16_t *want, int n) {   /* last n cycles BEFORE the current one */
+    if (e->ncycle < n + 1) return false;
+    for (int i = 0; i < n; i++) if (e->cycle[e->ncycle - 1 - n + i] != want[i]) return false;
+    return true;
+}
+static void nor_on_write(uc_engine *uc, uc_mem_type t, uint64_t addr64, int size, int64_t value, void *ud) {
+    (void)t;
+    t369 *e = ud;
+    uint32_t addr = (uint32_t)addr64, off = addr - FLASH_BASE;
+    uint16_t v = (uint16_t)value;
+    if (e->program_next) { e->program_next = false; e->programs++; nor_drop_restore(e, addr, size); return; }
+    if (e->buffer_left) { e->buffer_left--; nor_drop_restore(e, addr, size); return; }
+    if (e->nrestore < 64 && size <= 8) {
+        e->restore[e->nrestore].addr = addr; e->restore[e->nrestore].size = size;
+        uc_mem_read(uc, addr, e->restore[e->nrestore].old, size);
+        e->nrestore++;
+    }
+    if (e->buffer_count_next) { e->buffer_count_next = false; e->buffer_left = v + 1u; nor_arm_read_hook(e); return; }
+    if (v == 0x25 && e->ncycle >= 2 && e->cycle[e->ncycle - 2] == 0xAA && e->cycle[e->ncycle - 1] == 0x55) {
+        e->buffer_count_next = true; e->cmd_buffer++; e->ncycle = 0; nor_arm_read_hook(e); return;
+    }
+    if (v == 0x29) { e->programs++; e->ncycle = 0; nor_arm_read_hook(e); return; }
+    nor_push_cycle(e, v);
+    static const uint16_t unlock2[2] = {0xAA, 0x55}, erase5[5] = {0xAA, 0x55, 0x80, 0xAA, 0x55};
+    if (v == 0xF0 || v == 0xFF) e->ncycle = 0;
+    else if (v == 0xA0 && nor_seq(e, unlock2, 2)) e->program_next = true;
+    else if (v == 0x30 && nor_seq(e, erase5, 5)) {
+        if (e->nerase < 32) e->pending_erase[e->nerase++] = off & ~(0x20000u - 1);
+        e->cmd_erase++; e->ncycle = 0;
+    } else if (v == 0x10 && nor_seq(e, erase5, 5)) e->ncycle = 0;
+    else e->cmd_other++;
+    nor_arm_read_hook(e);
+}
+static void nor_on_read(uc_engine *uc, uc_mem_type t, uint64_t addr, int size, int64_t value, void *ud) {
+    (void)t; (void)addr; (void)size; (void)value;
+    t369 *e = ud;
+    for (int i = e->nrestore - 1; i >= 0; i--) uc_mem_write(uc, e->restore[i].addr, e->restore[i].old, e->restore[i].size);
+    e->nrestore = 0;
+    for (int i = 0; i < e->nerase; i++) { memset(e->flash + e->pending_erase[i], 0xFF, 0x20000); e->erases++; }
+    e->nerase = 0;
+    if (!e->program_next && e->read_hook_on) {
+        uc_hook_del(uc, e->read_hooks[0]); uc_hook_del(uc, e->read_hooks[1]);
+        e->read_hook_on = false;
+    }
+}
+
+/* ---------------------------------- CP15 emulation, TCM ----------------------------------- */
+static uint32_t sctlr(t369 *e) {
+    uc_arm_cp_reg r = {15, 0, 0, 1, 0, 0, 0, 0};
+    uc_reg_read(e->uc, UC_ARM_REG_CP_REG, &r);
+    return (uint32_t)r.val;
+}
+static void map_tcm(t369 *e, uint32_t val) {
+    uint32_t code = (val >> 1) & 0x1F;
+    if (code < 3) return;
+    uint32_t base = val & 0xFFFFF000u, size = 0x1000u << (code - 3);
+    for (uint32_t pg = base; pg < base + size; pg += PAGE) {
+        if (find_page(e, pg)) continue;
+        bool done = false;
+        for (int i = 0; i < e->ntcm; i++) if (e->tcm_pages[i] == pg) done = true;
+        if (done) continue;
+        if (uc_mem_map(e->uc, pg, PAGE, UC_PROT_ALL) == UC_ERR_OK && e->ntcm < 64) e->tcm_pages[e->ntcm++] = pg;
+    }
+}
+static void hook_cp15_site(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)size;
+    t369 *e = ud;
+    uint32_t a = (uint32_t)addr, a2 = a >= FLASH_BASE ? a - FLASH_BASE : a + FLASH_BASE;
+    for (int i = 0; i < e->ncp15; i++)
+        if (e->cp15_sites[i].addr == a || e->cp15_sites[i].addr == a2) {
+            wreg(e, RD_REGS[e->cp15_sites[i].rd], TCM_SIZE_REG); wreg(e, UC_ARM_REG_PC, a + 4); return;
+        }
+    for (int i = 0; i < e->ntcmsites; i++)
+        if (e->tcm_sites[i].addr == a || e->tcm_sites[i].addr == a2) {
+            int w = e->tcm_sites[i].which, rd = e->tcm_sites[i].rd;
+            if (e->tcm_sites[i].is_read) wreg(e, RD_REGS[rd], e->tcm_regions[w]);
+            else { e->tcm_regions[w] = rreg(e, RD_REGS[rd]); map_tcm(e, e->tcm_regions[w]); }
+            wreg(e, UC_ARM_REG_PC, a + 4);
+            return;
+        }
+    (void)uc;
+}
+static void scan_cp15(t369 *e) {
+    struct { uint32_t file_base, len; } imgs[2] = {{0, e->boot_len}, {MAIN_OFFSET, e->main_len}};
+    for (int k = 0; k < 2; k++) {
+        uint32_t guest = k == 0 ? 0 : FLASH_BASE + MAIN_OFFSET;
+        for (uint32_t off = 0; off + 4 <= imgs[k].len; off += 4) {
+            uint32_t w; memcpy(&w, e->flash + imgs[k].file_base + off, 4);
+            int rd = (w >> 12) & 0xF;
+            if (rd > 12) continue;
+            if ((w & 0xFFFF0FFFu) == 0xEE100F50u && e->ncp15 < 16) {          /* mrc c0,c0,2 */
+                e->cp15_sites[e->ncp15].addr = guest + off; e->cp15_sites[e->ncp15++].rd = rd;
+            } else if ((w & 0xFFEF0FDFu) == 0xEE090F11u && e->ntcmsites < 32) {  /* mcr/mrc c9,c1,{0,1} */
+                e->tcm_sites[e->ntcmsites].addr = guest + off; e->tcm_sites[e->ntcmsites].rd = rd;
+                e->tcm_sites[e->ntcmsites].which = (w >> 5) & 1;
+                e->tcm_sites[e->ntcmsites++].is_read = (w & 0x00100000u) != 0;
+            } else continue;
+            uc_hook h;
+            uint32_t a = guest + off, a2 = a >= FLASH_BASE ? a - FLASH_BASE : a + FLASH_BASE;
+            uc_hook_add(e->uc, &h, UC_HOOK_CODE, hook_cp15_site, e, a, a + 3);
+            uc_hook_add(e->uc, &h, UC_HOOK_CODE, hook_cp15_site, e, a2, a2 + 3);
+        }
+    }
+}
+
+/* -------------------------------------- exceptions, semihosting --------------------------- */
+static void take_exception(t369 *e, uint32_t vector, uint32_t mode, uint32_t ret) {
+    uint32_t cpsr = rreg(e, UC_ARM_REG_CPSR);
+    uint32_t base = (sctlr(e) & (1u << 13)) ? 0xFFFF0000u : 0;
+    wreg(e, UC_ARM_REG_CPSR, (cpsr & ~0x3Fu) | mode | 0x80);
+    wreg(e, UC_ARM_REG_SPSR, cpsr);
+    wreg(e, UC_ARM_REG_LR, ret);
+    wreg(e, UC_ARM_REG_PC, base + vector);
+}
+static uint32_t rd32(t369 *e, uint32_t a) { uint32_t v = 0; uc_mem_read(e->uc, a, &v, 4); return v; }
+static void semihost(t369 *e) {
+    uint32_t op = rreg(e, UC_ARM_REG_R0), arg = rreg(e, UC_ARM_REG_R1), ret = 0;
+    if (op < 32) e->semihost[op]++;
+    switch (op) {
+    case 0x15: { uint32_t buf = rd32(e, arg), z = 0; uc_mem_write(e->uc, buf, "", 1); uc_mem_write(e->uc, arg + 4, &z, 4); break; }
+    case 0x16: { uint32_t blk = rd32(e, arg); uint8_t z[16] = {0}; uc_mem_write(e->uc, blk, z, 16); break; }
+    case 0x18: uc_emu_stop(e->uc); snprintf(e->stop_buf, sizeof e->stop_buf, "semihosting exit (%#x)", arg); e->stop_reason = e->stop_buf; break;
+    case 0x01: { uint32_t name = rd32(e, arg), len = rd32(e, arg + 8); char s[16] = {0};
+                 uc_mem_read(e->uc, name, s, len < 15 ? len : 15); ret = strcmp(s, ":tt") == 0 ? 1 : 0xFFFFFFFFu; break; }
+    case 0x05: { uint32_t buf = rd32(e, arg + 4), len = rd32(e, arg + 8); char tmp[256];
+                 uint32_t n = len < 255 ? len : 255; uc_mem_read(e->uc, buf, tmp, n);
+                 for (uint32_t i = 0; i < n && e->nconsole + 1 < sizeof e->console; i++) e->console[e->nconsole++] = tmp[i];
+                 ret = 0; break; }
+    case 0x06: ret = rd32(e, arg + 8); break;
+    case 0x09: ret = 1; break;
+    case 0x02: case 0x0A: case 0x0C: case 0x13: ret = 0; break;
+    case 0x10: ret = (uint32_t)(e->clock / 1000000); break;
+    case 0x11: ret = 1262304000u; break;
+    default: ret = 0xFFFFFFFFu;
+    }
+    wreg(e, UC_ARM_REG_R0, ret);
+}
+static void on_intr(uc_engine *uc, uint32_t intno, void *ud) {
+    t369 *e = ud;
+    uint32_t pc = pc_of(e);
+    if (intno == 2) {
+        bool thumb = rreg(e, UC_ARM_REG_CPSR) & 0x20, sh;
+        if (thumb) { uint16_t i = 0; uc_mem_read(uc, pc - 2, &i, 2); sh = (i & 0xFF) == 0xAB; }
+        else { uint32_t i = 0; uc_mem_read(uc, pc - 4, &i, 4); sh = (i & 0xFFFFFF) == 0x123456; }
+        if (sh) { semihost(e); return; }
+        e->swis++;
+        take_exception(e, 0x08, 0x13, pc);
+        return;
+    }
+    uc_emu_stop(uc);
+    snprintf(e->stop_buf, sizeof e->stop_buf, "cpu exception %u at %08x", intno, pc);
+    e->stop_reason = e->stop_buf;
+}
+
+/* Skipped functions: return immediately with r0 = 0. Default list documents each shortcut. */
+static const struct { uint32_t addr; const char *why; } DEFAULT_SKIPS[] = {
+    {0x202C0778, "DSP boot + code download: there is no DSP; its callers ignore the result, and its "
+                 "busy-wait retries starve every lower-priority task"},
+};
+static void on_skip(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)addr; (void)size; (void)uc;
+    t369 *e = ud;
+    wreg(e, UC_ARM_REG_R0, 0);
+    wreg(e, UC_ARM_REG_PC, rreg(e, UC_ARM_REG_LR));
+}
+/* ---- XSR STL replacement: the firmware's TFS4 file system reads drive /a/ through XSR's sector
+ * translation layer (STL) on the OneNAND. Instead of emulating XSR's on-flash format, these STL
+ * entry points are answered from a plain FAT image (tools/make_fat.py), so TFS4's own FAT code
+ * reads the phone's real files. Signatures (from the TFS4 block-driver wrappers at 0x205FAxxx):
+ *   STL_Init(vol)                               0x205D0DA0
+ *   STL_Open(vol, part, info*)  info+0 = sectors 0x205D0E14
+ *   STL_Close(vol, part)                        0x205D0C0C
+ *   STL_Read(vol, part, lsn, n, [sp] buf)       0x205D10A4
+ *   STL_Write(vol, part, lsn, n, [sp] buf)      0x205D1214
+ *   STL_Delete(vol, part, lsn, n)               0x205D0CE4   (all return 0 = ok)  */
+enum { STL_INIT = 0x205D0DA0, STL_OPEN = 0x205D0E14, STL_CLOSE = 0x205D0C0C, STL_READ = 0x205D10A4,
+       STL_WRITE = 0x205D1214, STL_DELETE = 0x205D0CE4, STL_ERR = 0x80010000u };
+static void stl_return(t369 *e, uint32_t r0) {
+    wreg(e, UC_ARM_REG_R0, r0);
+    wreg(e, UC_ARM_REG_PC, rreg(e, UC_ARM_REG_LR));
+}
+static void on_stl(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)size;
+    t369 *e = ud;
+    uint32_t r1 = rreg(e, UC_ARM_REG_R1), r2 = rreg(e, UC_ARM_REG_R2), r3 = rreg(e, UC_ARM_REG_R3);
+    uint32_t sp = rreg(e, UC_ARM_REG_SP);
+    bool ours = rreg(e, UC_ARM_REG_R0) == 0 && r1 == 8;
+    switch ((uint32_t)addr) {
+    case STL_INIT: stl_return(e, 0); return;
+    case STL_OPEN:
+        if (!ours) { stl_return(e, STL_ERR); return; }
+        uc_mem_write(uc, r2, &e->disk_sectors, 4);
+        e->disk_opens++;
+        stl_return(e, 0); return;
+    case STL_CLOSE: case STL_DELETE: stl_return(e, 0); return;
+    case STL_READ: case STL_WRITE: {
+        uint32_t buf = 0;
+        uc_mem_read(uc, sp, &buf, 4);
+        if (!ours || (uint64_t)r2 + r3 > e->disk_sectors) { stl_return(e, STL_ERR); return; }
+        uint8_t *p = e->disk + (size_t)r2 * 512;
+        if (addr == STL_READ) { uc_mem_write(uc, buf, p, (size_t)r3 * 512); e->disk_reads += r3; }
+        else { uc_mem_read(uc, buf, p, (size_t)r3 * 512); e->disk_writes += r3; }
+        stl_return(e, 0); return;
+    }
+    }
+}
+bool t369_set_disk_image(t369 *e, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *d = malloc((size_t)n);
+    if (!d || fread(d, 1, (size_t)n, f) != (size_t)n) { free(d); fclose(f); return false; }
+    fclose(f);
+    free(e->disk);
+    e->disk = d; e->disk_sectors = (uint32_t)(n / 512);
+    static const uint32_t fns[] = {STL_INIT, STL_OPEN, STL_CLOSE, STL_READ, STL_WRITE, STL_DELETE};
+    for (size_t i = 0; i < sizeof fns / sizeof fns[0]; i++) {
+        uc_hook h;
+        uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_stl, e, fns[i], fns[i] + 1);
+    }
+    return true;
+}
+/* ---- write watch (diagnostics): log every CPU write that touches [lo, hi) ---- */
+typedef struct { uint64_t clock; uint32_t pc, addr, val; int size; } watch_rec;
+static watch_rec g_watch[2048]; static size_t g_nwatch;
+static void on_watch(uc_engine *uc, uc_mem_type type, uint64_t addr, int size, int64_t value, void *ud) {
+    (void)uc; (void)type;
+    t369 *e = ud;
+    if (g_nwatch >= sizeof g_watch / sizeof g_watch[0]) return;
+    watch_rec *w = &g_watch[g_nwatch++];
+    w->clock = e->clock; w->pc = rreg(e, UC_ARM_REG_PC); w->addr = (uint32_t)addr; w->val = (uint32_t)value; w->size = size;
+}
+void t369_watch_writes(t369 *e, uint32_t lo, uint32_t hi) {
+    uc_hook h;
+    uc_hook_add(e->uc, &h, UC_HOOK_MEM_WRITE, on_watch, e, lo, hi - 1);
+}
+void t369_print_watch(t369 *e, void *fp) {
+    FILE *f = fp; (void)e;
+    fprintf(f, "== watched writes (%zu):\n", g_nwatch);
+    for (size_t i = 0; i < g_nwatch; i++)
+        fprintf(f, "  %10llu pc %08x  [%08x] = %08x (%d bytes)\n", (unsigned long long)g_watch[i].clock, g_watch[i].pc,
+                g_watch[i].addr, g_watch[i].val, g_watch[i].size);
+}
+/* ---- screen: the firmware's main-LCD screen buffer (LCD_SCR_BUFFER in its MCC_LCD_DUMP screen
+ * capture code at 0x2016DDC0): 240x320 RGB565, row-major, at a fixed PSRAM address. ---- */
+#define SCR_BUFFER 0x30306BF6u
+bool t369_screen(t369 *e, uint16_t *out) {
+    return uc_mem_read(e->uc, SCR_BUFFER, out, T369_SCREEN_W * T369_SCREEN_H * 2) == UC_ERR_OK;
+}
+void t369_key(t369 *e, int row, int col, bool down) {
+    if (row < 0 || row > 7 || col < 0 || col > 7) return;
+    if (down) e->keys[row] |= (uint8_t)(1u << col); else e->keys[row] &= (uint8_t)~(1u << col);
+    e->kp_event = true;
+    t369_raise_irq(e, 16);
+}
+/* ---- fake SIM. The SIM access process SAP (process 0x14) sends GSM 11.11 commands to the
+ * smart-card driver process SMCPROC (0x11) as TDA_* messages; SMCPROC drives the card interface at
+ * 0x50406000 (driver 0x0C, IRQ 30), which isn't emulated. Instead, requests to SMCPROC are caught
+ * at the kernel's send function and answered by sim.c; the reply is built and sent by SMCPROC's
+ * own reply builders, after its globals are filled in:
+ *   TDA_RESET_CARD_REQ 0x1118 (payload +8: voltage class)  -> builder 0x207650F8: TDA_RESET_CARD_CNF,
+ *       copies 33 ATR bytes from *[0x30B23C0C]
+ *   TDA_REQ_DATA_FROM_CARD_REQ 0x1128 (+8: CLA INS P1 P2 P3)  -> builder 0x20765064:
+ *   TDA_SEND_DATA_TO_CARD_REQ  0x1130 (+8: header, +0x10: data)    TDA_ANSWER_FROM_CARD_CNF with
+ *       len = [0x30B23BFC] data bytes + SW1 SW2 copied from *[0x30B23C08] (flag [0x30B23BF1] = 1)
+ * The request message is freed (0x208537E8) first; a trampoline then enters the builder with the
+ * caller's return address, so SAP's send call returns normally. TDA_INIT_REQ still reaches the
+ * real SMCPROC, which sets up the buffers and reports the card as present. */
+enum { SEND_FN = 0x2085290E, MSG_FREE = 0x208537E8, RESET_BUILDER = 0x207650F8, ANSWER_BUILDER = 0x20765064,
+       SIM_TRAMP = 0x6000FF00, PROC_SAP = 0x14, PROC_SMCPROC = 0x11 };
+static void on_sim_send(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)addr; (void)size;
+    t369 *e = ud;
+    uint32_t r0 = rreg(e, UC_ARM_REG_R0), r1 = rreg(e, UC_ARM_REG_R1), id = rreg(e, UC_ARM_REG_R2), msg = rreg(e, UC_ARM_REG_R3);
+    if (r0 != PROC_SAP || r1 != PROC_SMCPROC || (id != 0x1118 && id != 0x1128 && id != 0x1130)) return;
+    uint32_t builder;
+    if (id == 0x1118) {
+        uint8_t atr[33] = {0}; uint32_t p = 0;
+        sim_atr(e->sim, atr, sizeof atr);
+        uc_mem_read(uc, 0x30B23C0C, &p, 4);
+        if (!p) return;                                         /* SMCPROC not initialised: let it fail */
+        uc_mem_write(uc, p, atr, sizeof atr);
+        builder = RESET_BUILDER;
+    } else {
+        uint8_t hdr[5], data[256], out[258]; int n = 0; uint32_t p = 0;
+        uc_mem_read(uc, msg + 8, hdr, 5);
+        int p3 = hdr[4] ? hdr[4] : 256;
+        if (id == 0x1130) uc_mem_read(uc, msg + 0x10, data, (size_t)p3);
+        uint16_t sw = sim_command(e->sim, hdr, id == 0x1130 ? data : NULL, out, &n);
+        if (e->nsim_log < 64) { memcpy(e->sim_log[e->nsim_log].hdr, hdr, 5); e->sim_log[e->nsim_log++].sw = sw; }
+        out[n] = (uint8_t)(sw >> 8); out[n + 1] = (uint8_t)sw;
+        uc_mem_read(uc, 0x30B23C08, &p, 4);
+        if (!p) return;
+        uc_mem_write(uc, p, out, (size_t)n + 2);
+        uint16_t len = (uint16_t)n; uint8_t one = 1;
+        uc_mem_write(uc, 0x30B23BFC, &len, 2);
+        uc_mem_write(uc, 0x30B23BF1, &one, 1);
+        builder = ANSWER_BUILDER;
+    }
+    uint16_t dest = PROC_SAP;                                    /* builders reply to [0x30B23BFA] */
+    uc_mem_write(uc, 0x30B23BFA, &dest, 2);
+    e->sim_lr = rreg(e, UC_ARM_REG_LR);
+    e->sim_builder = builder;
+    wreg(e, UC_ARM_REG_R0, msg);                                 /* free(request) ... */
+    wreg(e, UC_ARM_REG_LR, SIM_TRAMP | 1);                       /* ... then the trampoline */
+    wreg(e, UC_ARM_REG_PC, MSG_FREE | 1);
+}
+static void on_sim_tramp(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)uc; (void)addr; (void)size;
+    t369 *e = ud;
+    if (!e->sim_builder) return;
+    wreg(e, UC_ARM_REG_LR, e->sim_lr);                           /* builder returns to SAP's caller */
+    wreg(e, UC_ARM_REG_PC, e->sim_builder | 1);
+    e->sim_builder = 0;
+}
+void t369_set_sim(t369 *e, bool on) {
+    if (!on || e->sim) return;
+    e->sim = sim_create();
+    static const uint8_t bx_lr[2] = {0x70, 0x47};
+    uc_mem_write(e->uc, SIM_TRAMP, bx_lr, 2);
+    uc_hook h;
+    uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_sim_send, e, SEND_FN, SEND_FN + 1);
+    uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_sim_tramp, e, SIM_TRAMP, SIM_TRAMP + 1);
+}
+void t369_print_sim_log(t369 *e, void *fp) {
+    FILE *f = fp;
+    if (!e->sim) return;
+    fprintf(f, "== SIM: %u commands; first %zu:\n", sim_count(e->sim), e->nsim_log);
+    for (size_t i = 0; i < e->nsim_log; i++)
+        fprintf(f, "  %02X %02X %02X %02X %02X -> %04X%s", e->sim_log[i].hdr[0], e->sim_log[i].hdr[1], e->sim_log[i].hdr[2],
+                e->sim_log[i].hdr[3], e->sim_log[i].hdr[4], e->sim_log[i].sw, (i % 4 == 3) ? "\n" : "   ");
+    fprintf(f, "\n");
+}
+void t369_profile_from(t369 *e, uint64_t clock) {
+    e->prof_from = clock;
+    if (!e->prof) e->prof = calloc(65536, sizeof *e->prof);
+}
+void t369_print_profile(t369 *e, void *fp) {
+    FILE *f = fp;
+    if (!e->prof) return;
+    uint64_t total = 0;
+    for (int i = 0; i < 65536; i++) total += e->prof[i];
+    fprintf(f, "== profile from clock %llu: %llu blocks; top 64 KB regions:%c", (unsigned long long)e->prof_from, (unsigned long long)total, 10);
+    for (int k = 0; k < 20; k++) {
+        int best = -1; uint32_t bv = 0;
+        for (int i = 0; i < 65536; i++) if (e->prof[i] > bv) { bv = e->prof[i]; best = i; }
+        if (best < 0) break;
+        fprintf(f, "  %08x  %5.1f%%  %u%c", (uint32_t)best << 16, total ? 100.0 * bv / (double)total : 0.0, bv, 10);
+        e->prof[best] = 0;
+    }
+}
+void t369_skip_function(t369 *e, uint32_t fn) {
+    uc_hook h;
+    uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_skip, e, fn & ~1u, (fn & ~1u) + 1);
+}
+
+static void on_fatal(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)uc; (void)addr; (void)size;
+    t369 *e = ud;
+    uint32_t r0 = rreg(e, UC_ARM_REG_R0), r1 = rreg(e, UC_ARM_REG_R1), lr = rreg(e, UC_ARM_REG_LR);
+    e->faults = grow(e->faults, &e->capfaults, e->nfaults, sizeof *e->faults);
+    if (e->nfaults < e->capfaults) e->faults[e->nfaults++] = (t369_fault){e->clock, r0, r1, lr & ~1u};
+    if (e->suppress_fatal && r0 == 1) { wreg(e, UC_ARM_REG_R0, 0); wreg(e, UC_ARM_REG_PC, lr); }
+}
+
+/* ------------------------------------------ memory, blocks -------------------------------- */
+static bool on_unmapped(uc_engine *uc, uc_mem_type t, uint64_t addr, int size, int64_t v, void *ud) {
+    (void)t; (void)size; (void)v;
+    t369 *e = ud;
+    uint32_t a = (uint32_t)addr;
+    if (is_mmio(a)) return map_mmio_page(e, a) != NULL;
+    uint32_t base = a & ~0xFFFFu;
+    if (uc_mem_map(uc, base, 0x10000, UC_PROT_ALL) != UC_ERR_OK) return false;
+    if (e->nram < 512) e->ram_pages[e->nram++] = base;
+    return true;
+}
+static void enable_itcm(t369 *e) {
+    if (e->itcm_on) return;
+    uint8_t *tmp = malloc(ITCM_SIZE);
+    if (!tmp) return;
+    uc_mem_read(e->uc, 0, tmp, ITCM_SIZE);
+    uc_mem_unmap(e->uc, 0, ITCM_SIZE);
+    uc_mem_map(e->uc, 0, ITCM_SIZE, UC_PROT_ALL);
+    uc_mem_write(e->uc, 0, tmp, ITCM_SIZE);
+    free(tmp);
+    e->itcm_on = true;
+}
+static void count_block(t369 *e, uint32_t addr) {
+    uint32_t h = (addr * 2654435761u) >> 11 & (BLOCK_HASH - 1);
+    for (uint32_t i = 0; i < BLOCK_HASH; i++) {
+        block_ent *b = &e->blocks[(h + i) & (BLOCK_HASH - 1)];
+        if (b->count == 0) { b->addr = addr; b->count = 1; return; }
+        if (b->addr == addr) { b->count++; return; }
+    }
+}
+static void on_block(uc_engine *uc, uint64_t addr64, uint32_t size, void *ud) {
+    t369 *e = ud;
+    uint32_t addr = (uint32_t)addr64;
+    if (addr == FLASH_BASE + MAIN_OFFSET && !e->itcm_on) enable_itcm(e);
+    count_block(e, addr);
+    if (addr == 0 && e->clock > 0) {
+        e->restarts++;
+        if (e->stop_on_restart) { uc_emu_stop(uc); e->stop_reason = "jumped back to reset vector"; }
+    }
+    e->recent[e->recent_pos++ % RECENT_CAP] = addr;
+    if (e->prof && e->clock >= e->prof_from) e->prof[addr >> 16]++;
+    if (e->dma_due && e->clock >= e->dma_due) { e->dma_due = 0; e->dma_status |= 1; e->sub_pending |= 1u << 8; t369_raise_irq(e, 10); }
+    if (e->de_due && e->clock >= e->de_due) { e->de_due = 0; e->de_status |= 2; e->sub_pending |= 1u << 3; t369_raise_irq(e, 10); }
+    if (e->path_state == 1) {
+        if (addr == e->path_ret && rreg(e, UC_ARM_REG_SP) >= e->path_sp) e->path_state = 2;
+        else if (e->npath < 200000) {
+            e->path[e->npath].addr = addr; e->path[e->npath].r0 = rreg(e, UC_ARM_REG_R0);
+            e->path[e->npath].r1 = rreg(e, UC_ARM_REG_R1); e->path[e->npath].r2 = rreg(e, UC_ARM_REG_R2);
+            e->npath++;
+        }
+    }
+    e->clock += size >= 4 ? size / 4 : 1;
+    uint64_t wraps = e->clock >> 18;                      /* timer: IRQ 20 on each 16-bit wrap */
+    if (wraps != e->timer_wraps) {
+        e->timer_wraps = wraps;
+        if (stored(e, 0x50501008) & 0x20) t369_raise_irq(e, 20);
+    }
+    if (!(rreg(e, UC_ARM_REG_CPSR) & 0x80) && irq_line(e)) { uc_emu_stop(uc); e->irq_wanted = true; }
+}
+
+/* --------------------------------------------- setup -------------------------------------- */
+static uint8_t *read_file(const char *dir, const char *name, uint32_t *len) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *b = malloc((size_t)n);
+    if (b && fread(b, 1, (size_t)n, f) != (size_t)n) { free(b); b = NULL; }
+    fclose(f);
+    *len = (uint32_t)n;
+    return b;
+}
+
+t369 *t369_create(const char *fw_dir, const char **err) {
+    const char *dummy; if (!err) err = &dummy;
+    t369 *e = calloc(1, sizeof *e);
+    if (!e) { *err = "out of memory"; return NULL; }
+    e->suppress_fatal = true;
+    e->dsp_reset_level = 4;
+    e->gpio_in = 0xFFFFFDFFu;         /* inputs idle high (pull-ups): no microSD card (pin 5, active-low),
+                                         no pending event on pin 8; pin 9 low = slide closed (high =
+                                         QWERTY slide open: the UI turns to landscape) */
+    e->log = calloc(LOG_CAP, sizeof *e->log);
+    e->blocks = calloc(BLOCK_HASH, sizeof *e->blocks);
+    e->flash = aligned_alloc_4k(FLASH_SIZE);
+    e->nand_main = malloc((size_t)NAND_BLOCKS * NAND_PAGES * NAND_PAGESZ);
+    e->nand_spare = malloc((size_t)NAND_BLOCKS * NAND_PAGES * NAND_SPARESZ);
+    if (!e->log || !e->blocks || !e->flash || !e->nand_main || !e->nand_spare) { *err = "out of memory"; t369_destroy(e); return NULL; }
+    nand_init(e);
+    memset(e->flash, 0xFF, FLASH_SIZE);
+
+    uint32_t blen, mlen;
+    uint8_t *boot = read_file(fw_dir, "BootGen.cla", &blen), *mainimg = read_file(fw_dir, "T369UVJK3.cla", &mlen);
+    if (!boot || !mainimg || MAIN_OFFSET + mlen > FLASH_SIZE) { free(boot); free(mainimg); *err = "cannot read firmware"; t369_destroy(e); return NULL; }
+    memcpy(e->flash, boot, blen); memcpy(e->flash + MAIN_OFFSET, mainimg, mlen);
+    e->boot_len = blen; e->main_len = mlen;
+    free(boot); free(mainimg);
+    /* Patch: USB stack's "no matching configuration" fatal call -> two Thumb NOPs. */
+    static const uint8_t nop2[4] = {0xC0, 0x46, 0xC0, 0x46};
+    memcpy(e->flash + (0x204C2A12u - FLASH_BASE), nop2, 4);
+
+    if (uc_open(UC_ARCH_ARM, UC_MODE_ARM, &e->uc) != UC_ERR_OK) { *err = "uc_open failed"; t369_destroy(e); return NULL; }
+    uc_ctl_set_cpu_model(e->uc, UC_CPU_ARM_946);
+    uc_mem_map_ptr(e->uc, FLASH_BASE, FLASH_SIZE, UC_PROT_ALL, e->flash);
+    uc_mem_map_ptr(e->uc, 0, FLASH_SIZE, UC_PROT_ALL, e->flash);
+    uc_mem_map(e->uc, RAM_BASE, RAM_SIZE, UC_PROT_ALL);
+    uc_mem_map(e->uc, 0x60000000, 0x10000, UC_PROT_ALL);                 /* DSP shared memory */
+    e->ram_pages[e->nram++] = 0x60000000;
+
+    uc_hook h;
+    uc_hook_add(e->uc, &h, UC_HOOK_MEM_UNMAPPED, on_unmapped, e, 1, 0);
+    uc_hook_add(e->uc, &h, UC_HOOK_BLOCK, on_block, e, 1, 0);
+    uc_hook_add(e->uc, &h, UC_HOOK_INTR, on_intr, e, 1, 0);
+    uc_hook_add(e->uc, &h, UC_HOOK_MEM_WRITE, nor_on_write, e, FLASH_BASE, FLASH_BASE + FLASH_SIZE - 1);
+    uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_fatal, e, FATAL_HANDLER, FATAL_HANDLER + 1);
+
+    static const uint32_t pages[] = {0x50501000, 0x50403000, 0x50404000, 0x50504000, INTC, 0x50500000,
+                                     0x4401E000, 0x50230000, 0x50405000, 0x5040F000, 0x50503000};
+    for (size_t i = 0; i < sizeof pages / sizeof pages[0]; i++) map_mmio_page(e, pages[i]);
+    for (uint32_t pg = NAND_BASE; pg < NAND_END; pg += PAGE) map_mmio_page(e, pg);   /* OneNAND window */
+    map_mmio_page(e, 0x60100000);                                                    /* DSP host status */
+    e->i2c[0] = (i2c_bus){.emu = e, .base = 0x50405000, .irq = 28};
+    e->i2c[1] = (i2c_bus){.emu = e, .base = 0x5040F000, .irq = 6};
+    e->i2c[0].slaves[0x09] = &e->pmu;                                     /* power-management unit */
+    scan_cp15(e);
+    for (size_t i = 0; i < sizeof DEFAULT_SKIPS / sizeof DEFAULT_SKIPS[0]; i++) t369_skip_function(e, DEFAULT_SKIPS[i].addr);
+    return e;
+}
+
+void t369_destroy(t369 *e) {
+    if (!e) return;
+    if (e->uc) uc_close(e->uc);
+    for (int i = 0; i < e->npages; i++) free(e->pages[i]);
+    for (int i = 0; i < 2; i++) { free(e->i2c[i].txn); free(e->uart[i]); }
+    if (e->flash) aligned_free_4k(e->flash);
+    free(e->log); free(e->blocks); free(e->faults); free(e->pmu_log);
+    free(e->nand_main); free(e->nand_spare); free(e->disk); free(e->path); free(e->prof); sim_destroy(e->sim);
+    free(e);
+}
+
+const char *t369_run(t369 *e, uint64_t steps) {
+    e->stop_reason = NULL;
+    while (e->steps_done < steps && !e->stop_reason) {
+        uint64_t n = steps - e->steps_done; if (n > 200000) n = 200000;
+        uint32_t pc = pc_of(e);
+        if (rreg(e, UC_ARM_REG_CPSR) & 0x20) pc |= 1;
+        uc_err err = uc_emu_start(e->uc, pc, 0xFFFFFFFFu, 0, n);
+        if (err != UC_ERR_OK) {
+            snprintf(e->stop_buf, sizeof e->stop_buf, "%s at pc=%08x", uc_strerror(err), pc_of(e));
+            e->stop_reason = e->stop_buf;
+            break;
+        }
+        e->steps_done += n;
+        if (e->irq_wanted) {
+            e->irq_wanted = false;
+            if (irq_line(e) && !(rreg(e, UC_ARM_REG_CPSR) & 0x80)) {
+                take_exception(e, 0x18, 0x12, pc_of(e) + 4);              /* IRQ: LR = next + 4 */
+                e->irqs_taken++;
+            }
+        }
+    }
+    return e->stop_reason;
+}
+
+void t369_set_suppress_fatal(t369 *e, bool on) { e->suppress_fatal = on; }
+void t369_set_gpio_inputs(t369 *e, uint32_t levels) { e->gpio_in = levels; }
+void t369_set_stop_on_restart(t369 *e, bool on) { e->stop_on_restart = on; }
+void t369_pmu_preset(t369 *e, uint8_t reg, uint8_t val) { e->pmu.regs[reg] = val; }
+uint64_t t369_clock(const t369 *e) { return e->clock; }
+uint64_t t369_steps(const t369 *e) { return e->steps_done; }
+uint32_t t369_reg(const t369 *e, int id) { uint32_t v = 0; uc_reg_read(e->uc, id, &v); return v; }
+bool t369_mem_read(t369 *e, uint32_t addr, void *buf, size_t len) { return uc_mem_read(e->uc, addr, buf, len) == UC_ERR_OK; }
+size_t t369_faults(const t369 *e, const t369_fault **out) { *out = e->faults; return e->nfaults; }
+size_t t369_pmu_log(const t369 *e, const t369_pmu_access **out) { *out = e->pmu_log; return e->npmu; }
+size_t t369_i2c_log(const t369 *e, int bus, const t369_i2c_txn **out) { *out = e->i2c[bus].txn; return e->i2c[bus].ntxn; }
+
+/* --------------------------------------------- report ------------------------------------- */
+static int cmp_u32(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return x < y ? -1 : x > y; }
+
+void t369_report(t369 *e, void *fp) {
+    FILE *f = fp;
+    static const char *names[] = {"R0","R1","R2","R3","R4","R5","R6","R7","R8","R9","R10","R11","R12","SP","LR","PC","CPSR"};
+    static const int ids[] = {UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R4, UC_ARM_REG_R5,
+                              UC_ARM_REG_R6, UC_ARM_REG_R7, UC_ARM_REG_R8, UC_ARM_REG_R9, UC_ARM_REG_R10, UC_ARM_REG_R11,
+                              UC_ARM_REG_R12, UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_CPSR};
+    fprintf(f, "\n== stop: %s (steps %llu, clock %llu)\nregs:", e->stop_reason ? e->stop_reason : "step budget used",
+            (unsigned long long)e->steps_done, (unsigned long long)e->clock);
+    for (int i = 0; i < 17; i++) fprintf(f, " %s=%08x", names[i], rreg(e, ids[i]));
+    fprintf(f, "\n== semihosting calls:");
+    for (int i = 0; i < 32; i++) if (e->semihost[i]) fprintf(f, " %#x:%llu", i, (unsigned long long)e->semihost[i]);
+    fprintf(f, "  SWIs: %llu  restarts: %llu\n", (unsigned long long)e->swis, (unsigned long long)e->restarts);
+    size_t lvl1 = 0; for (size_t i = 0; i < e->nfaults; i++) lvl1 += e->faults[i].level == 1;
+    fprintf(f, "== firmware errors: %zu reported, %zu fatal (suppressed=%s)\n", e->nfaults, lvl1, e->suppress_fatal ? "yes" : "no");
+    for (size_t i = 0; i < e->nfaults; i++) {
+        bool dup = false;
+        for (size_t j = 0; j < i; j++) if (e->faults[j].code == e->faults[i].code && e->faults[j].caller == e->faults[i].caller) dup = true;
+        if (!dup) fprintf(f, "     level %u code %#010x from %08x (first at clock %llu)\n", e->faults[i].level,
+                          e->faults[i].code, e->faults[i].caller, (unsigned long long)e->faults[i].clock);
+    }
+    fprintf(f, "== IRQs: taken %llu; raised:", (unsigned long long)e->irqs_taken);
+    for (int n = 0; n < 64; n++) if (e->raised[n]) fprintf(f, " %d:%llu", n, (unsigned long long)e->raised[n]);
+    fprintf(f, "; delivered:");
+    for (int n = 0; n < 64; n++) if (e->delivered[n]) fprintf(f, " %d:%llu", n, (unsigned long long)e->delivered[n]);
+    fprintf(f, "\n");
+    for (int i = 0; i < 2; i++) {
+        i2c_bus *b = &e->i2c[i];
+        if (!b->ntxn) continue;
+        fprintf(f, "== I2C %08x: %zu transactions; first 30:\n", b->base, b->ntxn);
+        for (size_t k = 0; k < b->ntxn && k < 30; k++) {
+            fprintf(f, "     %#04x %c", b->txn[k].addr, b->txn[k].rw);
+            for (int j = 0; j < b->txn[k].n; j++) fprintf(f, " %02x", b->txn[k].data[j]);
+            fprintf(f, "\n");
+        }
+    }
+    if (e->disk)
+        fprintf(f, "== disk /a/ (FAT image, %u sectors): opens %llu, sectors read %llu, written %llu\n", e->disk_sectors,
+                (unsigned long long)e->disk_opens, (unsigned long long)e->disk_reads, (unsigned long long)e->disk_writes);
+    fprintf(f, "== NOR flash: buffer-program cmds %llu, sector-erase cmds %llu, other %llu; erases %llu, programs %llu\n",
+            (unsigned long long)e->cmd_buffer, (unsigned long long)e->cmd_erase, (unsigned long long)e->cmd_other,
+            (unsigned long long)e->erases, (unsigned long long)e->programs);
+    fprintf(f, "== OneNAND commands:");
+    for (int c = 0; c < 256; c++) if (e->nand_cmds[c]) fprintf(f, " %#04x:%llu", c, (unsigned long long)e->nand_cmds[c]);
+    fprintf(f, "\n");
+    for (int u = 0; u < 2; u++)
+        if (e->nuart[u]) {
+            fprintf(f, "== UART %08x output (%zu chars): ", u ? 0x50404000 : 0x50403000, e->nuart[u]);
+            for (size_t k = 0; k < e->nuart[u] && k < 3000; k++) { unsigned char c = (unsigned char)e->uart[u][k];
+                if (c >= 32 && c < 127) fputc(c, f); else fprintf(f, "\\x%02x", c); }
+            fprintf(f, "\n");
+        }
+    if (e->nconsole) fprintf(f, "== debug console: %.*s\n", (int)e->nconsole, e->console);
+    fprintf(f, "== last blocks before stop:");
+    for (size_t k = 0; k < 40; k++) {
+        size_t idx = (e->recent_pos - 40 + k) % RECENT_CAP;
+        if (e->recent_pos >= 40) fprintf(f, " %08x", e->recent[idx]);
+    }
+    fprintf(f, "\n\n== hottest code blocks (polling loops show up here):\n");
+    block_ent top[12] = {{0}};
+    for (uint32_t i = 0; i < BLOCK_HASH; i++) {
+        block_ent b = e->blocks[i];
+        if (!b.count) continue;
+        for (int k = 0; k < 12; k++) if (b.count > top[k].count) { memmove(&top[k + 1], &top[k], (11 - k) * sizeof top[0]); top[k] = b; break; }
+    }
+    for (int k = 0; k < 12 && top[k].count; k++) fprintf(f, "  %08x  x%llu\n", top[k].addr, (unsigned long long)top[k].count);
+    uint32_t bases[MAX_PAGES]; for (int i = 0; i < e->npages; i++) bases[i] = e->pages[i]->base;
+    qsort(bases, (size_t)e->npages, sizeof bases[0], cmp_u32);
+    fprintf(f, "\n== peripheral pages touched:");
+    for (int i = 0; i < e->npages; i++) fprintf(f, " %08x", bases[i]);
+    fprintf(f, "\n== extra RAM pages auto-mapped:");
+    for (int i = 0; i < e->nram; i++) fprintf(f, " %08x", e->ram_pages[i]);
+    fprintf(f, "\n\n== registers, most used (top 40):\n");
+    typedef struct { uint32_t addr, n, pc; char kind; } regstat;
+    regstat rtop[40] = {{0}};
+    size_t distinct = 0;
+    for (int i = 0; i < e->npages; i++) {
+        periph_page *p = e->pages[i];
+        for (uint32_t off = 0; off < PAGE; off++)
+            for (int k2 = 0; k2 < 2; k2++) {
+                uint32_t n = k2 ? p->nwrite[off] : p->nread[off];
+                if (!n) continue;
+                distinct++;
+                regstat r = {p->base + off, n, k2 ? p->pc_write[off] : p->pc_read[off], k2 ? 'w' : 'r'};
+                for (int k = 0; k < 40; k++) if (r.n > rtop[k].n) { memmove(&rtop[k + 1], &rtop[k], (39 - k) * sizeof rtop[0]); rtop[k] = r; break; }
+            }
+    }
+    for (int k = 0; k < 40 && rtop[k].n; k++)
+        fprintf(f, "  %c %08x  x%-8u first pc %08x  last value %08x\n", rtop[k].kind, rtop[k].addr, rtop[k].n,
+                rtop[k].pc, t369_periph_value(e, rtop[k].addr));
+    fprintf(f, "  (%zu distinct register accesses)\n", distinct);
+}
+
+/* RTOS task table (found from the kernel's "make ready" routine at 0x20851F0C):
+ *   0x300E12C4 + id*0x3C:  +0x00 list link, +0x04 saved SP, +0x08 stack base, +0x0C stack size,
+ *   +0x10/+0x14 list head/tail (message queue?), +0x38 priority, +0x39 task number, +0x3A state
+ *   (3 = ready; 0x13 seen on blocked tasks). */
+#define TASK_TABLE 0x300E12C4u
+#define TASK_SIZE  0x3Cu
+static bool in_code(uint32_t v) { return v >= 0x200A0000u && v < FLASH_BASE + MAIN_OFFSET + 0x1800000u; }
+
+void t369_print_tasks(t369 *e, void *fp, int max_frames) {
+    FILE *f = fp;
+    uint32_t cur = 0;
+    fprintf(f, "== RTOS tasks (table %08x, %u bytes each)\n", TASK_TABLE, TASK_SIZE);
+    for (int i = 0; i < 256; i++) {
+        uint8_t t[TASK_SIZE];
+        if (!t369_mem_read(e, TASK_TABLE + i * TASK_SIZE, t, TASK_SIZE)) break;
+        uint32_t link, sp, sbase, ssize, q0, q1;
+        memcpy(&link, t, 4); memcpy(&sp, t + 4, 4); memcpy(&sbase, t + 8, 4); memcpy(&ssize, t + 12, 4);
+        memcpy(&q0, t + 16, 4); memcpy(&q1, t + 20, 4);
+        if (ssize == 0 || ssize > 0x100000 || sbase < RAM_BASE || sbase >= RAM_BASE + RAM_SIZE) {
+            if (i > 0 && ssize == 0 && sbase == 0) break;
+            continue;
+        }
+        uint8_t prio = t[0x38], num = t[0x39], state = t[0x3A];
+        uint32_t used = sbase + ssize > sp ? sbase + ssize - sp : 0;
+        fprintf(f, "task %3d (#%3u) prio %3u state %02x  sp %08x  stack %08x+%-5u used %-5u queue %08x/%08x\n  ",
+                i, num, prio, state, sp, sbase, ssize, used, q0, q1);
+        int frames = 0;
+        for (uint32_t a = sp; a + 4 <= sbase + ssize && frames < max_frames; a += 4) {
+            uint32_t v = 0;
+            if (!t369_mem_read(e, a, &v, 4)) break;
+            if (in_code(v & ~1u)) { fprintf(f, " %08x%s", v & ~1u, (v & 1) ? "" : "a"); frames++; }
+        }
+        fprintf(f, "\n");
+        (void)cur; (void)link;
+    }
+}
+
+/* ---- call tracing: log calls to chosen functions with args, caller and return value ---- */
+typedef struct { uint32_t fn, r0, r1, r2, r3, lr, ret; uint64_t clock; bool returned; uint8_t mem[64]; } call_rec;
+typedef struct { t369 *e; uint32_t fn; } trace_ctx;
+static call_rec g_calls[4096]; static size_t g_ncalls;   /* diagnostics only */
+
+static void trace_ret(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)size;
+    t369 *e = ud;
+    for (size_t i = g_ncalls; i-- > 0;)
+        if (!g_calls[i].returned && g_calls[i].lr == (uint32_t)addr) {
+            g_calls[i].returned = true; g_calls[i].ret = rreg(e, UC_ARM_REG_R0); break;
+        }
+    (void)uc;
+}
+static void trace_entry(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)size;
+    trace_ctx *c = ud;
+    t369 *e = c->e;
+    if (g_ncalls >= sizeof g_calls / sizeof g_calls[0]) return;
+    if (e->clock < e->trace_from) return;
+    if (e->trace_filter && (rreg(e, UC_ARM_REG_R0) & 0xFF) != e->trace_match &&
+        (rreg(e, UC_ARM_REG_R1) & 0xFF) != e->trace_match) return;      /* keep the log for matches */
+    if (e->trace_min_r1 && rreg(e, UC_ARM_REG_R1) < e->trace_min_r1) return;
+    call_rec *r = &g_calls[g_ncalls++];
+    r->fn = (uint32_t)addr; r->clock = e->clock; r->returned = false;
+    r->r0 = rreg(e, UC_ARM_REG_R0); r->r1 = rreg(e, UC_ARM_REG_R1);
+    r->r2 = rreg(e, UC_ARM_REG_R2); r->r3 = rreg(e, UC_ARM_REG_R3);
+    r->lr = rreg(e, UC_ARM_REG_LR) & ~1u;
+    if (e->trace_mem) uc_mem_read(uc, e->trace_mem_reg == 0 ? r->r0 : e->trace_mem_reg == 1 ? r->r1 : e->trace_mem_reg == 2 ? r->r2 : r->r3, r->mem, e->trace_mem);
+    static uint32_t ret_sites[1024]; static size_t nret;      /* one return hook per call site */
+    for (size_t i = 0; i < nret; i++) if (ret_sites[i] == r->lr) return;
+    if (nret < 1024) {
+        ret_sites[nret++] = r->lr;
+        uc_hook h;
+        uc_hook_add(uc, &h, UC_HOOK_CODE, trace_ret, e, r->lr, r->lr + 1);
+    }
+}
+void t369_trace_filter(t369 *e, uint32_t match) { e->trace_filter = true; e->trace_match = match; }
+void t369_trace_min_r1(t369 *e, uint32_t min) { e->trace_min_r1 = min; }
+void t369_trace_from(t369 *e, uint64_t clock) { e->trace_from = clock; }
+void t369_trace_mem(t369 *e, uint32_t n, int reg) { e->trace_mem = n > 64 ? 64 : n; e->trace_mem_reg = reg; }
+void t369_trace_function(t369 *e, uint32_t fn) {
+    trace_ctx *c = malloc(sizeof *c);
+    if (!c) return;
+    c->e = e; c->fn = fn & ~1u;
+    uc_hook h;
+    uc_hook_add(e->uc, &h, UC_HOOK_CODE, trace_entry, c, c->fn, c->fn + 1);
+}
+static void path_entry(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)uc; (void)addr; (void)size;
+    t369 *e = ud;
+    if (e->path_state != 0) return;
+    e->path_state = 1;
+    e->path_ret = rreg(e, UC_ARM_REG_LR) & ~1u;
+    e->path_sp = rreg(e, UC_ARM_REG_SP);
+}
+void t369_record_path(t369 *e, uint32_t fn) {
+    e->path_fn = fn & ~1u;
+    e->path = calloc(200000, sizeof *e->path);
+    uc_hook h;
+    uc_hook_add(e->uc, &h, UC_HOOK_CODE, path_entry, e, e->path_fn, e->path_fn + 1);
+}
+void t369_print_path(t369 *e, void *fp) {
+    FILE *f = fp;
+    fprintf(f, "== path through %08x (%zu blocks, %s):\n", e->path_fn, e->npath,
+            e->path_state == 2 ? "returned" : e->path_state == 1 ? "still inside" : "never called");
+    for (size_t i = 0; i < e->npath; i++)
+        fprintf(f, "  %08x r0=%08x r1=%08x r2=%08x\n", e->path[i].addr, e->path[i].r0, e->path[i].r1, e->path[i].r2);
+}
+void t369_print_traces(t369 *e, void *fp, uint32_t only_r0_low8, bool filter) {
+    FILE *f = fp;
+    fprintf(f, "== traced calls (%zu):\n", g_ncalls);
+    for (size_t i = 0; i < g_ncalls; i++) {
+        call_rec *r = &g_calls[i];
+        if (filter && (r->r0 & 0xFF) != only_r0_low8 && (r->r1 & 0xFF) != only_r0_low8) continue;
+        fprintf(f, "  %10llu %08x(r0=%08x r1=%08x r2=%08x r3=%08x) from %08x -> %s%08x\n",
+                (unsigned long long)r->clock, r->fn, r->r0, r->r1, r->r2, r->r3, r->lr,
+                r->returned ? "" : "(no return yet) ", r->returned ? r->ret : 0);
+        if (e->trace_mem) {
+            fprintf(f, "             [r%d]", e->trace_mem_reg);
+            for (uint32_t k = 0; k < e->trace_mem; k++) fprintf(f, " %02x", r->mem[k]);
+            fputc(10, f);
+        }
+    }
+}
+
+void t369_print_blocks(t369 *e, uint32_t lo, uint32_t hi, void *fp) {
+    FILE *f = fp;
+    uint32_t *addrs = malloc(sizeof(uint32_t) * 65536); size_t n = 0;
+    if (!addrs) return;
+    for (uint32_t i = 0; i < BLOCK_HASH && n < 65536; i++)
+        if (e->blocks[i].count && e->blocks[i].addr >= lo && e->blocks[i].addr < hi) addrs[n++] = e->blocks[i].addr;
+    qsort(addrs, n, sizeof addrs[0], cmp_u32);
+    fprintf(f, "== code blocks executed in %08x-%08x (%zu):\n", lo, hi, n);
+    for (size_t k = 0; k < n; k++) {
+        uint32_t h = (addrs[k] * 2654435761u) >> 11 & (BLOCK_HASH - 1);
+        for (uint32_t i = 0; i < BLOCK_HASH; i++) {
+            block_ent *b = &e->blocks[(h + i) & (BLOCK_HASH - 1)];
+            if (b->addr == addrs[k] && b->count) { fprintf(f, "  %08x x%llu\n", b->addr, (unsigned long long)b->count); break; }
+        }
+    }
+    free(addrs);
+}
+
+void t369_print_regs_by_pc(t369 *e, uint32_t lo, uint32_t hi, void *fp) {
+    FILE *f = fp;
+    fprintf(f, "== registers first touched by code in %08x-%08x:\n", lo, hi);
+    for (int i = 0; i < e->npages; i++) {
+        periph_page *p = e->pages[i];
+        for (uint32_t off = 0; off < PAGE; off++) {
+            bool r = p->nread[off] && p->pc_read[off] >= lo && p->pc_read[off] < hi;
+            bool w = p->nwrite[off] && p->pc_write[off] >= lo && p->pc_write[off] < hi;
+            if (r || w)
+                fprintf(f, "  %08x reads %-7u (first pc %08x) writes %-7u (first pc %08x) value %08x\n", p->base + off,
+                        p->nread[off], p->pc_read[off], p->nwrite[off], p->pc_write[off], t369_periph_value(e, p->base + off));
+        }
+    }
+}
+
+void t369_print_page(t369 *e, uint32_t base, void *fp) {
+    FILE *f = fp;
+    periph_page *p = find_page(e, base & ~(PAGE - 1));
+    if (!p) { fprintf(f, "== page %08x: never touched\n", base); return; }
+    fprintf(f, "== page %08x:\n", p->base);
+    for (uint32_t off = 0; off < PAGE; off++) {
+        if (!p->nread[off] && !p->nwrite[off]) continue;
+        fprintf(f, "  +%03x  reads %-8u writes %-8u value %08x  first read pc %08x  first write pc %08x\n", off,
+                p->nread[off], p->nwrite[off], t369_periph_value(e, p->base + off), p->pc_read[off], p->pc_write[off]);
+    }
+}
+
+void t369_dump_access_log(t369 *e, void *fp) {
+    FILE *f = fp;
+    size_t start = (e->log_pos + LOG_CAP - e->log_len) % LOG_CAP;
+    for (size_t i = 0; i < e->log_len; i++) {
+        access_rec *r = &e->log[(start + i) % LOG_CAP];
+        fprintf(f, "%10llu %08x %c %08x %u %08x\n", (unsigned long long)r->clock, r->pc, r->kind, r->addr, r->size, r->val);
+    }
+}
