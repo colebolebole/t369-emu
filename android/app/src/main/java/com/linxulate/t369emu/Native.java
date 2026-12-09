@@ -1,0 +1,29 @@
+package com.linxulate.t369emu;
+
+import java.nio.ByteBuffer;
+
+/** JNI binding to libt369.so (Unicorn + the T369 emulator core, see ../../../../../native/jni.c). */
+final class Native {
+    static {
+        System.loadLibrary("t369");
+    }
+
+    static final int SCREEN_W = 240, SCREEN_H = 320;
+
+    private Native() {}
+
+    /** Loads BootGen.cla + T369UVJK3.cla from fwDir and the FAT image (may be null); 0 on failure. */
+    static native long create(String fwDir, String diskImage);
+    static native void destroy(long h);
+    /** Runs until the emulated clock reaches target; returns the stop reason or null. */
+    static native String runUntil(long h, long target);
+    static native long clock(long h);
+    static native long steps(long h);
+    /** Emulated clock units per second of phone time. */
+    static native double clockHz();
+    /** Copies the 240x320 RGB565 screen into a direct buffer; false until the screen is up. */
+    static native boolean screen(long h, ByteBuffer rgb565);
+    static native void key(long h, int row, int col, boolean down);
+    /** Moves queued sound (interleaved 16-bit stereo, 32 kHz) into buf; returns the sample count. */
+    static native int readAudio(long h, short[] buf);
+}

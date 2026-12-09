@@ -28,3 +28,13 @@ shots/fast/cands.png
 shots/fast/osd.png
 shots/**/*.txt
 shots/**/*.log
+
+# Android app: build outputs, native libraries (built by android/build_native.bat), downloaded Unicorn source
+android/build/
+android/build-native/
+android/app/build/
+android/.gradle/
+android/local.properties
+android/app/src/main/jniLibs/
+third_party/unicorn-src-dl/
+*.apk

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Simple launcher icon: a phone outline with a magenta screen. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <path android:fillColor="#202124" android:pathData="M14,3h20a4,4 0 0 1 4,4v34a4,4 0 0 1 -4,4h-20a4,4 0 0 1 -4,-4v-34a4,4 0 0 1 4,-4z" />
+    <path android:fillColor="#E20074" android:pathData="M14,8h20v20h-20z" />
+    <path android:fillColor="#5F6368" android:pathData="M16,32h4v3h-4zM22,32h4v3h-4zM28,32h4v3h-4zM16,37h4v3h-4zM22,37h4v3h-4zM28,37h4v3h-4z" />
+</vector>

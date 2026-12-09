@@ -55,7 +55,7 @@ Estimates as of 2026-12-09. "Full" means: the phone boots on an Android device a
 its UI and Java games show on screen, keys work, and the games are playable with sound.
 
 ```
-Overall                     ██████████████░░░░░░  ~72%
+Overall                     ███████████████░░░░░  ~78%
 
 Boot to home screen         ████████████████████  100%  animation, logo, home screen, no fatal errors
 Phone's file system         ██████████████████░░   90%  FAT image of the TFS package; writes not saved between runs
@@ -67,7 +67,7 @@ Java games on screen        █████████████████�
 Speed (real time)           ███████████████████░   95%  paced to real time; ~2x headroom in busy games, 6x overall
 Sound                       ████████████░░░░░░░░   60%  melodies + game music play (WAV/speakers); key tones, pause/resume missing
 Network (fake GSM)          ░░░░░░░░░░░░░░░░░░░░    0%  stays on "Searching"; not needed for games
-Android app                 ░░░░░░░░░░░░░░░░░░░░    0%  C core is portable; needs Unicorn for Android + UI
+Android app                 ███████████░░░░░░░░░   55%  runs in real time on the Android emulator; real phone untested
 ```
 
 Next milestone: sound pause/resume in the audio port (Holdem's table), key tones, Midnight Pool 2.
@@ -407,10 +407,13 @@ cd t369-emu
 `emu.py` reports the stop reason, debug UART text, flash activity, the hottest code blocks
 (polling loops), which hardware pages were touched, and per-register access counts.
 
-## Path to Android
-The harness is Python + Unicorn so the hardware can be explored quickly. Once the devices are
-understood, the plan is: rewrite the device models in C/C++ around Unicorn (or a smaller ARM
-core), build them with the NDK as part of an Android app, draw the emulated LCD framebuffer to a
-`SurfaceView`, map the on-screen keypad to the keypad controller, and fake the GSM radio so the OS
-doesn't wait forever for the network. Reaching the T369 home screen still needs interrupts,
-timers, the power key, the LCD controller and keypad, plus whatever the UI waits for.
+## Android app (`android/`)
+**The emulator runs on Android** (`android/README.md`): a small app with the phone's screen, an
+on-screen keypad, sound through AudioTrack and the same real-time pacing as the PC window. Unicorn
+2.1.4 is built for Android with the NDK (ARM target only) together with the C core into
+`libt369.so` (`android/build_native.bat`); the Java UI calls it through `native/jni.c`. The
+firmware and `tfs_a.img` are imported once from the phone's storage ("Import files").
+On the Android 16 x86_64 emulator it boots to the home screen at 100% speed using ~40% of one PC
+core, and Holdem runs with sound. Not yet tried on a real arm64 phone.
+Next: try it on a phone, build the file system image on the device (port `make_fat.py`) so only
+the firmware package is needed, save the phone's file system between runs, and a landscape layout.
