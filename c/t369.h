@@ -48,6 +48,16 @@ void t369_set_sim(t369 *e, bool on);
 void t369_print_sim_log(t369 *e, void *f);
 /* Answer the audio driver's DSP-dependent requests so sound requests complete (silently). */
 void t369_set_fake_audio(t369 *e, bool on);
+/* Write the firmware's debug trace lines (and kernel messages to/from the given process ids) to f. */
+void t369_set_fw_log(t369 *e, void *f, const uint8_t *procs, int nprocs);
+/* Emulated DSP audio output: plays the firmware's PCM stream (interleaved 16-bit), handing each
+ * 40 ms period to fn as it is played in emulated time. fn may be NULL (sound runs, nothing heard). */
+typedef void (*t369_pcm_fn)(void *ud, const int16_t *frames, int nframes, int channels, int rate);
+void t369_set_audio_out(t369 *e, t369_pcm_fn fn, void *ud);
+/* Fast mode: run slices end on the emulated clock instead of Unicorn's per-instruction count, and
+ * the hot-block statistics are off. Same behaviour, different step accounting (~7/16 clock per step). */
+void t369_set_fast(t369 *e, bool on);
+void t369_audio_stats(const t369 *e, uint64_t *periods, uint64_t *frames);
 
 /* Profiling: count executed blocks per 64 KB region from emulated clock `clock` on. */
 void t369_profile_from(t369 *e, uint64_t clock);

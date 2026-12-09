@@ -1,1 +1,1 @@
---at 1600m:key:lsoft --at 1630m:keyup:lsoft --at 1720m:key:right --at 1750m:keyup:right --at 1820m:key:right --at 1850m:keyup:right --at 1950m:key:ok --at 1980m:keyup:ok --at 2080m:key:3 --at 2110m:keyup:3 --at 2400m:key:up --at 2430m:keyup:up --at 2600m:key:ok --at 2630m:keyup:ok
+--at 2300m:key:lsoft --at 2330m:keyup:lsoft --at 2420m:key:right --at 2450m:keyup:right --at 2520m:key:right --at 2550m:keyup:right --at 2650m:key:ok --at 2680m:keyup:ok --at 2780m:key:3 --at 2810m:keyup:3 --at 3100m:key:up --at 3130m:keyup:up --at 3300m:key:ok --at 3330m:keyup:ok

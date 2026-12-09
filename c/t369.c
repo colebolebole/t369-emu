@@ -139,8 +139,20 @@ struct t369 {
     /* path recorder: blocks executed during one call of path_fn (diagnostics) */
     uint32_t path_fn, path_ret, path_sp; int path_state;   /* 0 idle, 1 recording, 2 done */
     struct { uint32_t addr, r0, r1, r2; } *path; size_t npath;
+    /* firmware debug log (trace function 0x204B1768) and kernel message log */
+    FILE *fwlog; uint8_t msg_procs[32];  /* bitmap of process ids whose messages are logged */
+    /* emulated DSP audio output (audio_tick) */
+    bool audio_out, aud_active, aud_armed; uint32_t dsp_irq, dsp_st, aud_target;
+    uint64_t aud_next, aud_due, aud_periods, aud_frames, aud_underruns, aud_wait_since, aud_refires;
+    uint32_t aud_pos, aud_ring, aud_size, aud_period, aud_rate, aud_ch;
+    t369_pcm_fn pcm_fn; void *pcm_ud;
+    uint64_t clock_limit;            /* fast mode: stop the current run slice at this clock */
+    bool fast, count_blocks;
+    uint32_t dsp_slot0;              /* timer-tick handler saved across the DSP boot tail */
 };
 
+/* emulated DSP audio output (see audio_tick) */
+enum { AUD_STATE = 0x30013B64, AUD_POS = 0x60000834, AUD_TARGET = 0x60000838, AUD_POLL = 200000, AUD_STEP_MS = 5 };
 static const int RD_REGS[13] = {UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R4,
                                 UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7, UC_ARM_REG_R8, UC_ARM_REG_R9,
                                 UC_ARM_REG_R10, UC_ARM_REG_R11, UC_ARM_REG_R12};
@@ -202,7 +214,10 @@ static uint64_t active_lines(t369 *e) {
 /* Sources 0-31 are enabled by INTC+0x10; the firmware's enable function ignores sources >= 32
  * (display engine 35, DMA 40, ...), which therefore are always enabled. */
 static uint64_t enabled_lines(t369 *e) {
-    return active_lines(e) & (0xFFFFFFFF00000000ull | stored(e, INTC + 0x10));
+    /* INTC+0x10 is a mask (1 = masked): the firmware writes ~(sources allowed at the current
+     * priority level) (0x201491AC). Read as an enable it let IRQs through only in the idle loop's
+     * window (where it writes 0x7FFFFFFF), so under load the DSP and timer interrupts starved. */
+    return active_lines(e) & (0xFFFFFFFF00000000ull | (uint32_t)~stored(e, INTC + 0x10));
 }
 static int intc_best(t369 *e) {
     uint64_t lines = enabled_lines(e);
@@ -307,7 +322,10 @@ static uint32_t dev_read(t369 *e, uint32_t a, uint32_t v) {
         return e->keys[(a - 0x50507040) / 4];                                   /* GPIO input levels */
     /* 0x50505018 bit 0: "peer ready" status (read-only). Polled with a 10000-try timeout after
      * each DSP command at 0x202BB5EC (fatal 0xEE050F8A on timeout); the idle loop reads it too. */
-    case 0x50505018: return v | 1;
+    case 0x50505018: return e->dsp_st | 1;    /* other bits: DSP events (bit 12 = DSP error report) */
+    /* 0x5050501C: DSP-to-ARM event flags, read by the DSP interrupt handler (IRQ 19, 0x202C2128);
+     * bit 10 (and 8) = "audio buffer played". The handler clears a flag by writing 0 to it. */
+    case 0x5050501C: return e->dsp_irq;
     /* 0x50220000: graphics/display engine (driver 0x1E). Its NXP-style module ID register must
      * read 0x3600, or the display renderer setup (0x208623E4) fails and no surface is created. */
     case 0x50220FFC: return 0x3600;
@@ -367,6 +385,19 @@ static void dev_write(t369 *e, uint32_t a, uint32_t v) {
         return;
     }
     if (a == INTC + 0x08) { if ((v & 0x80) && e->n_in_service) e->n_in_service--; return; }
+    if (a == 0x5050501C) { e->dsp_irq &= v; return; }                     /* write 0 to clear */
+    if (a == 0x50505018) { e->dsp_st &= v; return; }
+    /* ARM-to-DSP doorbells: the emulated DSP takes each request at once (reads back 0). Bit 10 of
+     * 0x50505000 = "audio buffer queued": interrupt when the ring position reaches [0x60000838]. */
+    if (a == 0x50505000 || a == 0x5050500C) {
+        if (a == 0x50505000 && (v & 0x400)) {
+            uc_mem_read(e->uc, AUD_TARGET, &e->aud_target, 4);
+            if (e->aud_size) e->aud_target %= e->aud_size;
+            e->aud_armed = true;
+        }
+        set_stored(e, a, 0);
+        return;
+    }
     /* Frame completion: without these interrupts every frame ended by a watchdog timeout
      * (timer 0x7E7E00) followed by a 1.25 s panel re-initialisation. */
     if (a == 0x50290004 || a == 0x50290010) { e->sub_pending &= ~v; return; }    /* acknowledge lines */
@@ -711,10 +742,8 @@ static void on_intr(uc_engine *uc, uint32_t intno, void *ud) {
 }
 
 /* Skipped functions: return immediately with r0 = 0. Default list documents each shortcut. */
-static const struct { uint32_t addr; const char *why; } DEFAULT_SKIPS[] = {
-    {0x202C0778, "DSP boot + code download: there is no DSP; its callers ignore the result, and its "
-                 "busy-wait retries starve every lower-priority task"},
-};
+/* (The DSP boot, 0x202C0778, used to be skipped here; see on_dsp_boot.) */
+static const struct { uint32_t addr; const char *why; } DEFAULT_SKIPS[] = {{0, NULL}};
 static void on_skip(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
     (void)addr; (void)size; (void)uc;
     t369 *e = ud;
@@ -926,7 +955,7 @@ void t369_print_profile(t369 *e, void *fp) {
 static bool hau_fake(uint32_t id) {
     switch (id) {
     case 0x6800: case 0x6828: case 0x6830: return false;     /* INIT, SET/GET_VOLUME: real HAU */
-    default: return (id & 0xFF00) == 0x6800 && (id & 7) == 0;  /* other HAU requests (…0 / …8) */
+    default: return (id & 0xFF00) == 0x6800 && (id & 7) == 0;  /* other HAU requests (â€¦0 / â€¦8) */
     }
 }
 static void on_audio_send(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
@@ -943,6 +972,171 @@ void t369_set_fake_audio(t369 *e, bool on) {
     if (!on) return;
     uc_hook h;
     uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_audio_send, e, SEND_FN, SEND_FN + 1);
+}
+/* ---- firmware debug log. Most modules print through the trace function 0x204B1768
+ * (r0 = module id, r1 = printf format, r2.. = arguments); it is normally disabled
+ * (flag [0x30005225] != 1). Formatted here and written with the clock. */
+enum { FW_TRACE_FN = 0x204B1768 };
+static void read_cstr(t369 *e, uint32_t a, char *out, size_t cap) {
+    size_t i = 0;
+    for (; i + 1 < cap; i++) { uint8_t c = 0; if (uc_mem_read(e->uc, a + (uint32_t)i, &c, 1) != UC_ERR_OK || !c) break; out[i] = (char)c; }
+    out[i] = 0;
+}
+static void fw_format(t369 *e, const char *fmt, uint32_t r2, uint32_t r3, uint32_t sp, char *out, size_t cap) {
+    uint32_t regs[2] = {r2, r3}; int argi = 0; size_t n = 0;
+    for (const char *p = fmt; *p && n + 1 < cap; p++) {
+        if (*p != '%') { out[n++] = *p; continue; }
+        char spec[16]; size_t k = 0; spec[k++] = '%'; p++;
+        while (*p && strchr("-+ #0123456789.", *p) && k < 10) spec[k++] = *p++;
+        while (*p == 'l' || *p == 'h') p++;
+        if (!*p) break;
+        char c = *p; char tmp[256];
+        if (c == '%') { out[n++] = '%'; continue; }
+        uint32_t v = 0;
+        if (argi < 2) v = regs[argi]; else uc_mem_read(e->uc, sp + 4u * (uint32_t)(argi - 2), &v, 4);
+        argi++;
+        if (c == 's') { char s[200]; read_cstr(e, v, s, sizeof s); spec[k++] = 's'; spec[k] = 0; snprintf(tmp, sizeof tmp, spec, s); }
+        else if (c == 'd' || c == 'i') { spec[k++] = 'd'; spec[k] = 0; snprintf(tmp, sizeof tmp, spec, (int32_t)v); }
+        else if (c == 'p') { snprintf(tmp, sizeof tmp, "0x%x", v); }
+        else if (strchr("uxXoc", c)) { spec[k++] = c; spec[k] = 0; snprintf(tmp, sizeof tmp, spec, v); }
+        else { snprintf(tmp, sizeof tmp, "%%%c", c); }
+        for (char *q = tmp; *q && n + 1 < cap; q++) out[n++] = *q;
+    }
+    out[n] = 0;
+}
+static void on_fw_trace(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)uc; (void)addr; (void)size;
+    t369 *e = ud;
+    if (!e->fwlog) return;
+    char fmt[512], line[1024];
+    read_cstr(e, rreg(e, UC_ARM_REG_R1), fmt, sizeof fmt);
+    fw_format(e, fmt, rreg(e, UC_ARM_REG_R2), rreg(e, UC_ARM_REG_R3), rreg(e, UC_ARM_REG_SP), line, sizeof line);
+    size_t L = strlen(line);
+    while (L && (line[L - 1] == 10 || line[L - 1] == 13)) line[--L] = 0;
+    fprintf(e->fwlog, "%12llu [%02x] %s%c", (unsigned long long)e->clock, rreg(e, UC_ARM_REG_R0) & 0xFF, line, 10);
+}
+static void on_msg_log(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)addr; (void)size;
+    t369 *e = ud;
+    if (!e->fwlog) return;
+    uint32_t from = rreg(e, UC_ARM_REG_R0) & 0xFF, to = rreg(e, UC_ARM_REG_R1) & 0xFF, id = rreg(e, UC_ARM_REG_R2), m = rreg(e, UC_ARM_REG_R3);
+    if (!((e->msg_procs[from >> 3] >> (from & 7)) & 1) && !((e->msg_procs[to >> 3] >> (to & 7)) & 1)) return;
+    uint32_t w[6] = {0};
+    if (m) uc_mem_read(uc, m, w, sizeof w);
+    fprintf(e->fwlog, "%12llu MSG %02x -> %02x id %04x  [%08x %08x %08x %08x %08x %08x]%c", (unsigned long long)e->clock,
+            from, to, id & 0xFFFF, w[0], w[1], w[2], w[3], w[4], w[5], 10);
+}
+void t369_set_fw_log(t369 *e, void *fp, const uint8_t *procs, int nprocs) {
+    e->fwlog = fp;
+    uc_hook h;
+    uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_fw_trace, e, FW_TRACE_FN, FW_TRACE_FN + 1);
+    for (int i = 0; i < nprocs; i++) e->msg_procs[procs[i] >> 3] |= (uint8_t)(1u << (procs[i] & 7));
+    if (nprocs) uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_msg_log, e, SEND_FN, SEND_FN + 1);
+}
+/* ---- emulated DSP audio output. The phone renders MIDI on the ARM (COMIDI, process 0x6C) and
+ * the audio port (process 0x70) streams the PCM through a ring buffer that the DSP plays:
+ *   stream state 0x30013B64: u16 +0 = 4 while playing; +0x10 = queue of buffer descriptors;
+ *   +0x14 = config: u16 +0 sample-rate index, u16 +2 = channels - 1, +4 ring address,
+ *   +8 period bytes (40 ms), +0x10 ring size.
+ * For each queued buffer the ARM writes the ring position at which it wants an interrupt to
+ * 0x60000838 and rings the doorbell (bit 10 of 0x50505000; it waits for the DSP to clear it). When
+ * the DSP's play position reaches that point it stores the position at 0x60000834, sets bit 10 of
+ * 0x5050501C and raises IRQ 19; the handler (0x2069A6F4) then pops the descriptor, whose callback
+ * tells the audio port to refill (message 0x7060), and COMIDI renders the next block. Without
+ * these interrupts every melody stopped after its first blocks, and a Java game that waited for its
+ * sound froze. Here the ring is played in 5 ms steps of emulated time (handed to pcm_fn); the OS
+ * tick (IRQ 20, every 2^18 clock) is taken to be the 4.615 ms GSM frame. */
+#define CLOCK_PER_MS (262144.0 / 4.615)
+static const uint32_t AUD_RATES[9] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000};
+static void audio_tick(t369 *e) {
+    uint16_t st = 0; uint32_t cfg = 0;
+    uc_mem_read(e->uc, AUD_STATE, &st, 2);
+    uc_mem_read(e->uc, AUD_STATE + 0x14, &cfg, 4);
+    if (st != 4 || !cfg) { e->aud_active = false; e->aud_armed = false; e->aud_wait_since = 0; e->aud_next = e->clock + AUD_POLL; return; }
+    uint64_t step_clock = (uint64_t)(AUD_STEP_MS * CLOCK_PER_MS);
+    if (!e->aud_active) {
+        uint16_t idx = 0, ch = 0;
+        uc_mem_read(e->uc, cfg, &idx, 2); uc_mem_read(e->uc, cfg + 2, &ch, 2);
+        uc_mem_read(e->uc, cfg + 4, &e->aud_ring, 4);
+        uc_mem_read(e->uc, cfg + 8, &e->aud_period, 4);
+        uc_mem_read(e->uc, cfg + 0x10, &e->aud_size, 4);
+        e->aud_rate = AUD_RATES[idx < 9 ? idx : 6]; e->aud_ch = ch ? 2 : 1;
+        if (!e->aud_period || e->aud_size < e->aud_period || e->aud_size > 0x100000) { e->aud_next = e->clock + AUD_POLL; return; }
+        e->aud_active = true; e->aud_pos = 0;
+        e->aud_due = e->clock + step_clock;
+    }
+    if (e->clock < e->aud_due) { e->aud_next = e->aud_due; return; }
+    if (!e->aud_armed) {
+        /* Nothing queued: wait for the ARM instead of replaying stale ring data. The real DSP keeps
+         * playing and, a ring cycle later, passes the old target and interrupts again; that is how
+         * the firmware recovers when its refill came after the last interrupt (it re-arms only from
+         * the interrupt handler). Here the interrupt is repeated after one period of waiting. */
+        uint64_t period_clock = (uint64_t)(1000.0 * (e->aud_period / (2 * e->aud_ch)) / e->aud_rate * CLOCK_PER_MS);
+        if (!e->aud_wait_since) e->aud_wait_since = e->clock;
+        else if (e->clock - e->aud_wait_since >= period_clock) {
+            e->aud_wait_since = e->clock; e->aud_refires++;
+            uc_mem_write(e->uc, AUD_POS, &e->aud_pos, 4);
+            e->dsp_irq |= 0x400;
+            t369_raise_irq(e, 19);
+        }
+        e->aud_due = e->clock + step_clock / 4; e->aud_next = e->aud_due; e->aud_underruns++;
+        return;
+    }
+    e->aud_wait_since = 0;
+    uint32_t frame_bytes = 2 * e->aud_ch, n = e->aud_rate * AUD_STEP_MS / 1000 * frame_bytes, done = 0;
+    uint32_t left = (e->aud_target + e->aud_size - e->aud_pos) % e->aud_size;
+    int16_t buf[48 * AUD_STEP_MS * 2];
+    if (n > sizeof buf) n = sizeof buf;
+    if (left < n) n = left;                   /* play up to the requested position, no further */
+    while (done < n) {
+        uint32_t chunk = n - done, room = e->aud_size - e->aud_pos;
+        if (chunk > room) chunk = room;
+        uc_mem_read(e->uc, e->aud_ring + e->aud_pos, (uint8_t *)buf + done, chunk);
+        done += chunk; e->aud_pos = (e->aud_pos + chunk) % e->aud_size;
+    }
+    if (e->pcm_fn && n) e->pcm_fn(e->pcm_ud, buf, (int)(n / frame_bytes), (int)e->aud_ch, (int)e->aud_rate);
+    e->aud_frames += n / frame_bytes;
+    if (n == left) {
+        e->aud_armed = false;
+        e->aud_periods++;
+        uc_mem_write(e->uc, AUD_POS, &e->aud_pos, 4);
+        e->dsp_irq |= 0x400;
+        t369_raise_irq(e, 19);
+    }
+    e->aud_due += step_clock;
+    e->aud_next = e->aud_due;
+}
+/* The DSP boot (0x202C0778) is skipped: there is no DSP core, and its busy-wait retries starved
+ * every lower-priority task. Its last step installs the DSP interrupt handlers (IRQ 19: event
+ * flags 0x202C2128; 20 and 21) and enables those sources; that tail (0x202C1BF8) still runs: the
+ * function's prologue (push {r4-r7, lr}; sub sp, #0x2C) is done here and execution enters the tail,
+ * which ends with the function's own epilogue. */
+enum { DSP_BOOT = 0x202C0778, DSP_BOOT_TAIL = 0x202C1BF8, DSP_BOOT_RET = 0x202C1C12, DSP_SLOT0 = 0x30FA2324 };
+static void on_dsp_boot(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)addr; (void)size;
+    t369 *e = ud;
+    uint32_t sp = rreg(e, UC_ARM_REG_SP) - 20;
+    uint32_t saved[5] = {rreg(e, UC_ARM_REG_R4), rreg(e, UC_ARM_REG_R5), rreg(e, UC_ARM_REG_R6),
+                         rreg(e, UC_ARM_REG_R7), rreg(e, UC_ARM_REG_LR)};
+    uc_mem_write(uc, sp, saved, sizeof saved);
+    wreg(e, UC_ARM_REG_SP, sp - 0x2C);
+    wreg(e, UC_ARM_REG_PC, DSP_BOOT_TAIL | 1);
+    uc_mem_read(uc, DSP_SLOT0, &e->dsp_slot0, 4);
+}
+/* The tail also makes 0x202C1D34 the timer-tick handler (slot 0x30FA2324): the DSP-synchronised
+ * tick, which checks the timer against the DSP frame and reported 0xE7020201 ("tick late") on every
+ * tick here. The handler that was there before (0x202B13E0) is put back. */
+static void on_dsp_boot_ret(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)addr; (void)size;
+    t369 *e = ud;
+    if (e->dsp_slot0) { uc_mem_write(uc, DSP_SLOT0, &e->dsp_slot0, 4); e->dsp_slot0 = 0; }
+}
+void t369_set_audio_out(t369 *e, t369_pcm_fn fn, void *ud) {
+    e->audio_out = true; e->pcm_fn = fn; e->pcm_ud = ud;
+}
+void t369_audio_stats(const t369 *e, uint64_t *periods, uint64_t *frames) {
+    if (periods) *periods = e->aud_periods;
+    if (frames) *frames = e->aud_frames;
 }
 void t369_skip_function(t369 *e, uint32_t fn) {
     uc_hook h;
@@ -992,7 +1186,7 @@ static void on_block(uc_engine *uc, uint64_t addr64, uint32_t size, void *ud) {
     t369 *e = ud;
     uint32_t addr = (uint32_t)addr64;
     if (addr == FLASH_BASE + MAIN_OFFSET && !e->itcm_on) enable_itcm(e);
-    count_block(e, addr);
+    if (e->count_blocks) count_block(e, addr);
     if (addr == 0 && e->clock > 0) {
         e->restarts++;
         if (e->stop_on_restart) { uc_emu_stop(uc); e->stop_reason = "jumped back to reset vector"; }
@@ -1001,6 +1195,7 @@ static void on_block(uc_engine *uc, uint64_t addr64, uint32_t size, void *ud) {
     if (e->prof && e->clock >= e->prof_from) e->prof[addr >> 16]++;
     if (e->dma_due && e->clock >= e->dma_due) { e->dma_due = 0; e->dma_status |= 1; e->frames_composed++; e->sub_pending |= 1u << 8; t369_raise_irq(e, 10); }
     if (e->de_due && e->clock >= e->de_due) { e->de_due = 0; e->de_status |= 2; e->sub_pending |= 1u << 3; t369_raise_irq(e, 10); }
+    if (e->audio_out && e->clock >= e->aud_next) audio_tick(e);
     if (e->path_state == 1) {
         if (addr == e->path_ret && rreg(e, UC_ARM_REG_SP) >= e->path_sp) e->path_state = 2;
         else if (e->npath < 200000) {
@@ -1015,7 +1210,8 @@ static void on_block(uc_engine *uc, uint64_t addr64, uint32_t size, void *ud) {
         e->timer_wraps = wraps;
         if (stored(e, 0x50501008) & 0x20) t369_raise_irq(e, 20);
     }
-    if (!(rreg(e, UC_ARM_REG_CPSR) & 0x80) && irq_line(e)) { uc_emu_stop(uc); e->irq_wanted = true; }
+    if (irq_line(e) && !(rreg(e, UC_ARM_REG_CPSR) & 0x80)) { uc_emu_stop(uc); e->irq_wanted = true; }
+    else if (e->clock_limit && e->clock >= e->clock_limit) uc_emu_stop(uc);
 }
 
 /* --------------------------------------------- setup -------------------------------------- */
@@ -1043,6 +1239,7 @@ t369 *t369_create(const char *fw_dir, const char **err) {
                                          QWERTY slide open: the UI turns to landscape) */
     e->log = calloc(LOG_CAP, sizeof *e->log);
     e->blocks = calloc(BLOCK_HASH, sizeof *e->blocks);
+    e->count_blocks = true;
     e->flash = aligned_alloc_4k(FLASH_SIZE);
     e->nand_main = malloc((size_t)NAND_BLOCKS * NAND_PAGES * NAND_PAGESZ);
     e->nand_spare = malloc((size_t)NAND_BLOCKS * NAND_PAGES * NAND_SPARESZ);
@@ -1091,7 +1288,10 @@ t369 *t369_create(const char *fw_dir, const char **err) {
     e->i2c[0].slaves[0x4D] = &e->i2c_dev[1];
     e->i2c[0].slaves[0x25] = &e->i2c_dev[2];
     scan_cp15(e);
-    for (size_t i = 0; i < sizeof DEFAULT_SKIPS / sizeof DEFAULT_SKIPS[0]; i++) t369_skip_function(e, DEFAULT_SKIPS[i].addr);
+    for (size_t i = 0; i < sizeof DEFAULT_SKIPS / sizeof DEFAULT_SKIPS[0]; i++)
+        if (DEFAULT_SKIPS[i].addr) t369_skip_function(e, DEFAULT_SKIPS[i].addr);
+    { uc_hook h; uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_dsp_boot, e, DSP_BOOT, DSP_BOOT + 1);
+      uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_dsp_boot_ret, e, DSP_BOOT_RET, DSP_BOOT_RET + 1); }
     return e;
 }
 
@@ -1109,10 +1309,23 @@ void t369_destroy(t369 *e) {
 const char *t369_run(t369 *e, uint64_t steps) {
     e->stop_reason = NULL;
     while (e->steps_done < steps && !e->stop_reason) {
-        uint64_t n = steps - e->steps_done; if (n > 200000) n = 200000;
+        uint64_t n = steps - e->steps_done, cap = e->fast ? 20000 : 200000; if (n > cap) n = cap;
         uint32_t pc = pc_of(e);
         if (rreg(e, UC_ARM_REG_CPSR) & 0x20) pc |= 1;
-        uc_err err = uc_emu_start(e->uc, pc, 0xFFFFFFFFu, 0, n);
+        uc_err err;
+        if (e->fast) {
+            /* Unicorn's instruction count limit instruments every instruction; instead the slice
+             * ends on the emulated clock (block hook). One step ~ 7/16 clock, as measured with
+             * counted slices, so step-based schedules (key presses) keep their timing. */
+            uint64_t c0 = e->clock;
+            e->clock_limit = c0 + (n * 7 + 15) / 16;
+            err = uc_emu_start(e->uc, pc, 0xFFFFFFFFu, 0, 0);
+            e->clock_limit = 0;
+            uint64_t used = (e->clock - c0) * 16 / 7;
+            if (!e->irq_wanted && !e->stop_reason) used = n;
+            n = used < n ? used : n;
+            if (!n) n = 1;
+        } else err = uc_emu_start(e->uc, pc, 0xFFFFFFFFu, 0, n);
         if (err != UC_ERR_OK) {
             snprintf(e->stop_buf, sizeof e->stop_buf, "%s at pc=%08x", uc_strerror(err), pc_of(e));
             e->stop_reason = e->stop_buf;
@@ -1131,6 +1344,7 @@ const char *t369_run(t369 *e, uint64_t steps) {
 }
 
 void t369_set_suppress_fatal(t369 *e, bool on) { e->suppress_fatal = on; }
+void t369_set_fast(t369 *e, bool on) { e->fast = on; e->count_blocks = !on; }
 void t369_set_gpio_inputs(t369 *e, uint32_t levels) { e->gpio_in = levels; }
 void t369_set_stop_on_restart(t369 *e, bool on) { e->stop_on_restart = on; }
 void t369_pmu_preset(t369 *e, uint8_t reg, uint8_t val) { e->pmu.regs[reg] = val; }
@@ -1181,6 +1395,13 @@ void t369_report(t369 *e, void *fp) {
         }
     }
     if (e->audio_faked) fprintf(f, "== audio: %llu HAU requests answered (silent)%c", (unsigned long long)e->audio_faked, 10);
+    if (e->audio_out) fprintf(f, "== DSP audio: %s, %s, pos %x target %x, ring %08x size %x, %llu waits, %llu repeated interrupts%c",
+                              e->aud_active ? "streaming" : "idle", e->aud_armed ? "armed" : "not armed", e->aud_pos,
+                              e->aud_target, e->aud_ring, e->aud_size, (unsigned long long)e->aud_underruns,
+                              (unsigned long long)e->aud_refires, 10);
+    if (e->audio_out) fprintf(f, "   IRQ 19: pending %d, enabled %d, in service %d (top %d), CPSR %08x%c", (int)(e->pending >> 19 & 1),
+                              (int)(~stored(e, INTC + 0x10) >> 19 & 1), e->n_in_service,
+                              e->n_in_service ? e->in_service[e->n_in_service - 1] : -1, rreg(e, UC_ARM_REG_CPSR), 10);
     if (e->disk)
         fprintf(f, "== disk /a/ (FAT image, %u sectors): opens %llu, sectors read %llu, written %llu\n", e->disk_sectors,
                 (unsigned long long)e->disk_opens, (unsigned long long)e->disk_reads, (unsigned long long)e->disk_writes);
@@ -1326,7 +1547,7 @@ void t369_trace_function(t369 *e, uint32_t fn) {
 static void path_entry(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
     (void)uc; (void)addr; (void)size;
     t369 *e = ud;
-    if (e->path_state != 0) return;
+    if (e->path_state != 0 || e->clock < e->trace_from) return;   /* first call from --trace-from on */
     e->path_state = 1;
     e->path_ret = rreg(e, UC_ARM_REG_LR) & ~1u;
     e->path_sp = rreg(e, UC_ARM_REG_SP);

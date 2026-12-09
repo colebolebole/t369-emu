@@ -39,6 +39,10 @@
  *   --page ADDR           print every accessed register of that 4 KB device page; repeatable
  *   --dump ADDR:LEN       hex-dump emulated memory at the end (hex values); repeatable
  *   --dump-file FILE      write the --dump regions as raw binary to FILE instead
+ *   --fw-log FILE         write the firmware's own debug trace output to FILE
+ *   --msgs P,P,..         also log kernel messages to/from these process ids (hex) in the --fw-log file
+ *   --wav FILE            write the sound the phone plays (emulated DSP output) to a WAV file
+ *   --exact               exact instruction-counted run slices (about 4x slower; adds hot-block statistics)
  */
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
@@ -103,6 +107,24 @@ static int key_pos(const char *s, unsigned *row, unsigned *col) {
     fprintf(stderr, "unknown key %s%c", s, 10);
     exit(2);
 }
+/* --wav: the emulated DSP's audio output, written as a 16-bit PCM WAV file. */
+typedef struct { FILE *f; unsigned long bytes; int channels, rate; } wav_out;
+static void put32(FILE *f, unsigned long v) { for (int i = 0; i < 4; i++) fputc((int)(v >> (8 * i)) & 0xFF, f); }
+static void put16(FILE *f, unsigned v) { fputc((int)v & 0xFF, f); fputc((int)(v >> 8) & 0xFF, f); }
+static void wav_header(wav_out *w) {
+    fseek(w->f, 0, SEEK_SET);
+    fwrite("RIFF", 1, 4, w->f); put32(w->f, 36 + w->bytes); fwrite("WAVEfmt ", 1, 8, w->f);
+    put32(w->f, 16); put16(w->f, 1); put16(w->f, (unsigned)w->channels); put32(w->f, (unsigned long)w->rate);
+    put32(w->f, (unsigned long)w->rate * 2ul * (unsigned long)w->channels); put16(w->f, 2u * (unsigned)w->channels); put16(w->f, 16);
+    fwrite("data", 1, 4, w->f); put32(w->f, w->bytes);
+}
+static void wav_pcm(void *ud, const int16_t *frames, int nframes, int channels, int rate) {
+    wav_out *w = ud;
+    if (!w->f) return;
+    if (!w->rate) { w->rate = rate; w->channels = channels; wav_header(w); }
+    fseek(w->f, 0, SEEK_END);
+    w->bytes += (unsigned long)fwrite(frames, 2, (size_t)nframes * (size_t)channels, w->f) * 2ul;
+}
 static int cmp_event(const void *x, const void *y) {
     const event *a = x, *b = y; return a->at < b->at ? -1 : a->at > b->at;
 }
@@ -127,6 +149,8 @@ int main(int argc, char **argv) {
     unsigned dump_addr[16], dump_len[16]; int ndump = 0; const char *dumpfile = NULL;
     static char default_fw[1024], default_disk[1024];
     const char *disk = NULL; int no_disk = 0, no_sim = 0, sim_log = 0;
+    const char *fwlog_path = NULL; unsigned char msgp[64]; int nmsgp = 0;
+    const char *wav_path = NULL; static wav_out wav; int fast = 1;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -151,6 +175,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--disk") && i + 1 < argc) disk = argv[++i];
         else if (!strcmp(a, "--no-disk")) no_disk = 1;
         else if (!strcmp(a, "--no-sim")) no_sim = 1;
+        else if (!strcmp(a, "--fw-log") && i + 1 < argc) fwlog_path = argv[++i];
+        else if (!strcmp(a, "--wav") && i + 1 < argc) wav_path = argv[++i];
+        else if (!strcmp(a, "--fast")) fast = 1;
+        else if (!strcmp(a, "--exact")) fast = 0;
+        else if (!strcmp(a, "--msgs") && i + 1 < argc) {
+            char *s = argv[++i];
+            while (*s && nmsgp < 64) { msgp[nmsgp++] = (unsigned char)strtoul(s, &s, 16); if (*s == ',') s++; else break; }
+        }
         else if (!strcmp(a, "--sim-log")) sim_log = 1;
         else if (!strcmp(a, "--watch") && i + 1 < argc && nwatch < 8) {
             if (sscanf(argv[++i], "%x:%x", &watch_lo[nwatch], &watch_hi[nwatch]) == 2) { watch_hi[nwatch] += watch_lo[nwatch]; nwatch++; }
@@ -207,6 +239,14 @@ int main(int argc, char **argv) {
     if (disk && !no_disk && !t369_set_disk_image(e, disk)) { fprintf(stderr, "cannot read disk image %s\n", disk); return 1; }
     t369_set_sim(e, !no_sim);
     t369_set_fake_audio(e, true);
+    if (wav_path && !(wav.f = fopen(wav_path, "wb"))) { fprintf(stderr, "cannot write %s%c", wav_path, 10); return 1; }
+    t369_set_audio_out(e, wav.f ? wav_pcm : NULL, &wav);
+    t369_set_fast(e, fast);
+    if (fwlog_path) {
+        FILE *lf = fopen(fwlog_path, "w");
+        if (!lf) { fprintf(stderr, "cannot write %s%c", fwlog_path, 10); return 1; }
+        t369_set_fw_log(e, lf, msgp, nmsgp);
+    }
     t369_set_suppress_fatal(e, !keep_fatal);
     t369_set_stop_on_restart(e, stop_restart);
     for (int i = 0; i < nskip; i++) t369_skip_function(e, skips[i]);
@@ -284,6 +324,12 @@ int main(int argc, char **argv) {
     if (nwatch) { printf("%c", 10); t369_print_watch(e, stdout); }
     if (prof) { printf("%c", 10); t369_print_profile(e, stdout); }
     if (sim_log) { printf("%c", 10); t369_print_sim_log(e, stdout); }
+    {
+        unsigned long long periods = 0, frames = 0;
+        t369_audio_stats(e, &periods, &frames);
+        if (periods) printf("== sound: %llu periods played (%.1f s of audio)%c", periods, wav.rate ? (double)frames / wav.rate : frames / 32000.0, 10);
+        if (wav.f) { if (wav.rate) wav_header(&wav); fclose(wav.f); }
+    }
     if (path_fn) { printf("\n"); t369_print_path(e, stdout); }
     if (ntrace) { printf("\n"); t369_print_traces(e, stdout, trace_match, trace_filter); }
     for (int i = 0; i < nblk; i++) { printf("\n"); t369_print_blocks(e, blk_lo[i], blk_hi[i], stdout); }

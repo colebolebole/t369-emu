@@ -32,22 +32,27 @@ as the first argument), and for the file system image in `disk\tfs_a.img`.
 | `[` or numpad `*` / `]` or numpad `/` | `*` / `#` |
 | Page Up / Page Down | Volume up / down |
 | P / F12 | Pause / save a screenshot (`screenshot_NNN.bmp` next to the exe) |
+| M | Mute / unmute sound |
 
-The home screen appears after about 2 minutes (≈1.6 G instructions at ~15 M/s). Each key press
-is held for at least 30 M instructions (~2 s) inside the phone, because its keyboard task
-debounces; a quick tap still registers. The UI is slow compared with the real phone.
+The home screen appears after about 40 seconds (≈2.0 G steps at ~55-70 M/s), with the T-Mobile
+start-up melody. Each key press is held for at least 30 M steps inside the phone, because its
+keyboard task debounces; a quick tap still registers. The emulator runs at roughly half the
+real phone's speed, so **sound plays with gaps** (it is produced slower than real time).
 
-Java games: Menu → Media → Games and Apps → My games → pick one → Start. Answer **No** to
-Holdem's "Enable Sound?" (left soft key, F1) and ✗ to COLLAPSE!'s (right soft key, F2): with sound on
-games freeze, because sound output isn't emulated yet. Midnight Pool 2 doesn't get past a white screen yet.
+Java games: Menu → Media → Games and Apps → My games → pick one → Start.
+- **Holdem**: "Enable Sound?" has *No* on the left (F1) and *Yes* on the right (F2). With sound on,
+  the menu music plays and the nickname screen works, but the step after it (the table pauses and
+  resumes the music) still freezes; answer *No* to play a full game.
+- **COLLAPSE!**: ✓ (F1) or ✗ (F2) both work now; it plays its jingle, then the menu is silent.
+- **Midnight Pool 2** still stops on a white screen after the Java logo (not a sound problem).
 
 ## Progress to a full working emulator on Android
 
-Estimates as of 2026-12-08. "Full" means: the phone boots on an Android device at usable speed,
+Estimates as of 2026-12-09. "Full" means: the phone boots on an Android device at usable speed,
 its UI and Java games show on screen, keys work, and the games are playable with sound.
 
 ```
-Overall                     ████████████░░░░░░░░  ~60%
+Overall                     █████████████░░░░░░░  ~67%
 
 Boot to home screen         ████████████████████  100%  animation, logo, home screen, no fatal errors
 Phone's file system         ██████████████████░░   90%  FAT image of the TFS package; writes not saved between runs
@@ -56,25 +61,25 @@ UI display (menus, screens) █████████████████�
 Keypad                      █████████████████░░░   85%  whole matrix mapped; End/power key and QWERTY slide missing
 Java games running          ████████████████░░░░   80%  Holdem + COLLAPSE! play (sound off); Midnight Pool 2 stays white
 Java games on screen        ██████████████████░░   90%  shown from the composited frame buffer
-Speed (real time)           ████░░░░░░░░░░░░░░░░   20%  ~15M instr/s on a PC; boot to home ≈ 1.8 min
-Sound                       ███░░░░░░░░░░░░░░░░░   15%  audio driver answered; playback needs the audio output path
+Speed (real time)           ██████████░░░░░░░░░░   50%  ~55-70 M steps/s; about half real time; boot ≈ 40 s
+Sound                       ████████████░░░░░░░░   60%  melodies + game music play (WAV/speakers); key tones, pause/resume missing
 Network (fake GSM)          ░░░░░░░░░░░░░░░░░░░░    0%  stays on "Searching"; not needed for games
 Android app                 ░░░░░░░░░░░░░░░░░░░░    0%  C core is portable; needs Unicorn for Android + UI
 ```
 
-Next milestone: the audio output path (melody playback callbacks), then real sound on the PC.
+Next milestone: sound pause/resume in the audio port (Holdem's table), key tones, then speed.
 
-## Status (2026-12-08)
+## Status (2026-12-09)
 **The firmware boots to the T-Mobile home screen with a fake SIM card, and the phone can be
 operated with its keys**: menus, the dialer, settings, and the Games and Apps list, where the
-built-in Java games run: **Holdem is playable** (answer *No* to its sound prompt; with sound on it
-freezes at its menu). Everything on screen is drawn by the phone's own
+built-in Java games run: **Holdem is playable** (with sound on its menu music plays, but the table
+still freezes, so answer *No* for a full game). **Sound works**: start-up melody and game music. Everything on screen is drawn by the phone's own
 firmware. No fatal errors in a 5-billion-instruction session.
 - Boot: power-on animation → "Samsung SGH-T369" → home screen ("Searching" for a network, which
   doesn't exist) (`shots/sim/sim_sheet.png`). Without the fake SIM (`--no-sim`): "Insert SIM".
 - The phone's own files are served from a FAT image of its TFS package.
 - Not yet: network (GSM is a stand-in, so "Searching" forever), the power/End key (on the power
-  chip), the QWERTY keyboard (slide open), sound, real-time speed (~15M instr/s; boot to home ≈ 1.8 min).
+  chip), the QWERTY keyboard (slide open), key tones, real-time speed (about half speed; boot to home ≈ 40 s).
 
 ![boot](shots/contact_sheet.png)
 
@@ -100,7 +105,8 @@ firmware. No fatal errors in a 5-billion-instruction session.
 | Keypad controller 0x50507000 (IRQ 16, driver 7) | **emulated**: 8 row registers of column bits at +0x40 (also mirrored at 0x50308040), +0x08 bit 0 = "no new data" |
 | SIM card | **faked at the driver-message level** (`c/sim.c`, see below) |
 | Slide sensor (GPIO pin 9) | low = closed (portrait UI, default); high = QWERTY slide open (landscape UI) |
-| Sound, power/End key, QWERTY keyboard, GSM network | not yet |
+| DSP audio output (IRQ 19, 0x5050501C / 0x50505000, 0x60000834/38) | **emulated**: plays the PCM ring, interrupts per 40 ms block (see "Sound") |
+| Power/End key, QWERTY keyboard, GSM network | not yet |
 
 ### RTOS layout (found with the task inspector, `t369emu --tasks`)
 - **Task table** `0x300E12C4`, 0x3C bytes per task: +0x04 saved SP, +0x08/+0x0C stack base/size,
@@ -230,10 +236,43 @@ landscape. Default inputs are now `0xFFFFFDFF` (slide closed). `--gpio ffffffff`
 - Firmware chip: build tag `SYSOL_5210_PNX6511_EUROPE_LAB_MM` and a chip table (PCF5212/5213,
   PNX5221/5230, PNX6511/6711…): NXP Nexperia "Sysol 5210" platform. The DSP core is not identified.
 
+### Sound (seventh session)
+**The phone now plays its own music**: the T-Mobile start-up melody and Holdem's menu music come
+out of the emulator (`--wav FILE` in the CLI, speakers in `T369 Emulator.exe`).
+- The firmware's own debug log was the key: `--fw-log FILE` captures every line printed through
+  the trace function `0x204B1768` (normally disabled), and `--msgs 6c,70,...` adds the kernel
+  messages to/from chosen processes.
+- **How sound works on this phone**: melodies are rendered **on the ARM** by a software MIDI synth
+  (COMIDI, process 0x6C, `Wrap_Process`). The audio port (process 0x70) mixes the PCM into a ring
+  buffer (32 kHz stereo 16-bit, 0x5A00 bytes = 180 ms, in 40 ms blocks) that the DSP plays. For each
+  block the ARM writes the ring position it wants an interrupt at to `0x60000838` and rings bit 10
+  of `0x50505000`; the DSP stores its position at `0x60000834`, sets bit 10 of `0x5050501C` and raises
+  **IRQ 19**. The handler (`0x2069A6F4`) pops the next buffer descriptor, whose callback (message
+  0x7060) makes the port refill and COMIDI render the next block.
+- `audio_tick` (`c/t369.c`) is that DSP: it plays the ring in 5 ms steps of emulated time up to the
+  requested position, hands the samples to a callback (WAV writer or waveOut), and interrupts. It
+  waits rather than replaying stale data when the ARM is late, and repeats the interrupt after one
+  block with nothing queued (the real DSP free-runs and hits the old target again).
+- Fixes found on the way:
+  - The DSP boot (`0x202C0778`, skipped) ends by installing the DSP interrupt handlers; that tail
+    (`0x202C1BF8`) now runs (`on_dsp_boot`). It also installs a DSP-synchronised timer tick that
+    reported "tick late" (0xE7020201) on every tick, so the previous tick handler is put back.
+  - `0x50505018` / `0x5050501C` are write-0-to-clear flag registers, `0x50505000` / `0x5050500C`
+    doorbells the DSP takes at once. Reading back stored "clear" masks had raised fake DSP errors.
+  - **The interrupt controller's `INTC+0x10` is a mask (1 = masked)**, not an enable: the firmware
+    writes `~(sources allowed at the current priority)`. Read the wrong way round, interrupts only
+    got through during the idle loop's brief all-open window, so under load the DSP and timer
+    interrupts starved. Boot is faster since (home at ~2.0 G steps).
+- **Speed**: Unicorn's instruction-count limit instruments every instruction. Run slices now end
+  on the emulated clock instead (`t369_set_fast`, default; `--exact` for the old mode): ~15 to ~55-70 M
+  steps/s, about half the real phone's speed. Live sound therefore has gaps.
+- Still missing: key tones (`GAUDIO_TONES`, generated by the DSP), and pause/resume of a stream:
+  Holdem pauses and resumes its music when the table opens, the port's buffer queue ends up empty
+  and the game waits for it. Midnight Pool 2's white screen is unrelated to sound.
+
 ### Next
-Find where melody/PCM data goes (DSP command or DMA), acknowledge it at the right pace so games
-with sound on run, then capture it (or the MIDI/SMAF files themselves) and play it on the PC.
-Then Midnight Pool 2, the power/End key, QWERTY keyboard, a fake network, speed
+Stream pause/resume in the audio port, key tones, Midnight Pool 2, then more speed (idle
+skipping), the power/End key, QWERTY keyboard and a fake network.
 
 ## Hardware worked out so far
 | Address | What |
@@ -273,7 +312,7 @@ handler, context; the context's second word is the device base address).
 
 ## C core (`c/`) — use this for long runs
 `c/t369.c` + `c/t369.h` are a C port of `emu.py`'s core: same device models, same report. They're
-about **30x faster** (~16M emulated instructions/s; 500M instructions in 30 s instead of ~15 min)
+about **100x faster** than Python (~55-70 M steps/s with the default fast run loop)
 and are written to be embedded in the Android app later (no globals, no console I/O in the core).
 It reproduces the Python runs exactly (same interrupts, errors, I2C traffic and final state).
 
@@ -310,7 +349,11 @@ c\t369emu.exe --watch 306d47c0:40            # who writes this memory, when, and
 c\t369emu.exe --no-disk                      # boot without the file system image
 c\t369emu.exe --steps 1700m --at 1510m:key:5 --at 1540m:keyup:5 --shot k.bmp   # press 5 at the idle screen
 c\t369emu.exe --trace 2085290e --trace-from 800m   # trace only after boot (clock units)
+c\t369emu.exe --steps 3g --wav boot.wav      # record the phone's sound (start-up melody)
+c\t369emu.exe --fw-log fw.txt --msgs 6c,70   # the firmware's own debug log + kernel messages
+c\t369emu.exe --exact --blocks 2069a000:2069b000   # exact step counting + hot-block statistics
 ```
+Key scripts (`java_keys_fast.txt`, `mygames_keys.txt`) are timed for the default (fast) mode.
 `find_fb.py` scans a RAM dump for frame-buffer-like data (it was only partly useful; the real
 screen buffer address came from the firmware's screen-capture code).
 `c/sweep.sh` boots once per single power-chip status bit and summarises each run.

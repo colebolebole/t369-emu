@@ -6,6 +6,8 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <mmsystem.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include "t369.h"
@@ -38,6 +40,53 @@ static int paused, shots;
 static double mips;
 static const char *stop_reason;
 static char exe_dir[MAX_PATH];
+
+/* ---- sound: the phone's audio output (emulated DSP, t369_set_audio_out) played with waveOut.
+ * Blocks of ~100 ms are queued as they are produced; when the emulator runs slower than real
+ * time the device drains between blocks and the sound has gaps. M mutes. */
+#define SND_BLOCK_MS 100
+#define SND_NBUF 16
+static HWAVEOUT wave_out; static int snd_rate, snd_ch, muted;
+static WAVEHDR snd_hdr[SND_NBUF]; static int16_t *snd_data[SND_NBUF]; static int snd_next;
+static int16_t *snd_acc; static int snd_acc_n, snd_acc_cap;
+static void snd_flush(void) {
+    if (!wave_out || !snd_acc_n) return;
+    WAVEHDR *h = &snd_hdr[snd_next];
+    if (h->dwFlags & WHDR_PREPARED) {
+        if (!(h->dwFlags & WHDR_DONE)) { snd_acc_n = 0; return; }       /* all buffers busy: drop */
+        waveOutUnprepareHeader(wave_out, h, sizeof *h);
+    }
+    memcpy(snd_data[snd_next], snd_acc, (size_t)snd_acc_n * sizeof(int16_t));
+    memset(h, 0, sizeof *h);
+    h->lpData = (LPSTR)snd_data[snd_next]; h->dwBufferLength = (DWORD)snd_acc_n * sizeof(int16_t);
+    waveOutPrepareHeader(wave_out, h, sizeof *h);
+    waveOutWrite(wave_out, h, sizeof *h);
+    snd_next = (snd_next + 1) % SND_NBUF;
+    snd_acc_n = 0;
+}
+static void on_pcm(void *ud, const int16_t *frames, int nframes, int channels, int rate) {
+    (void)ud;
+    if (!wave_out || rate != snd_rate || channels != snd_ch) {
+        if (wave_out) { waveOutReset(wave_out); for (int i = 0; i < SND_NBUF; i++) if (snd_hdr[i].dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(wave_out, &snd_hdr[i], sizeof snd_hdr[i]); waveOutClose(wave_out); wave_out = NULL; }
+        WAVEFORMATEX f = {0};
+        f.wFormatTag = WAVE_FORMAT_PCM; f.nChannels = (WORD)channels; f.nSamplesPerSec = (DWORD)rate;
+        f.wBitsPerSample = 16; f.nBlockAlign = (WORD)(2 * channels); f.nAvgBytesPerSec = f.nSamplesPerSec * f.nBlockAlign;
+        if (waveOutOpen(&wave_out, WAVE_MAPPER, &f, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) { wave_out = NULL; return; }
+        snd_rate = rate; snd_ch = channels;
+        snd_acc_cap = rate * channels * SND_BLOCK_MS / 1000;
+        snd_acc = realloc(snd_acc, (size_t)snd_acc_cap * sizeof(int16_t)); snd_acc_n = 0;
+        for (int i = 0; i < SND_NBUF; i++) { snd_data[i] = realloc(snd_data[i], (size_t)snd_acc_cap * sizeof(int16_t)); memset(&snd_hdr[i], 0, sizeof snd_hdr[i]); }
+        snd_next = 0;
+    }
+    if (muted || !snd_acc) return;
+    int n = nframes * channels;
+    while (n > 0) {
+        int room = snd_acc_cap - snd_acc_n, k = n < room ? n : room;
+        memcpy(snd_acc + snd_acc_n, frames, (size_t)k * sizeof(int16_t));
+        snd_acc_n += k; frames += k; n -= k;
+        if (snd_acc_n == snd_acc_cap) snd_flush();
+    }
+}
 
 static void key_event(int vk, int down) {
     for (size_t i = 0; i < NKEYS; i++) {
@@ -116,18 +165,20 @@ static void paint(HWND hwnd) {
              "]  or  num /\t#\n"
              "PgUp / PgDn\tVolume\n\n"
              "P\tPause\n"
+             "M\tMute sound\n"
              "F12\tScreenshot\n\n"
              "Keys register after a short\n"
              "hold (the phone debounces).\n"
              "Java games: Menu > Media >\n"
              "Games and Apps > My games.\n"
-             "Answer NO to 'Enable sound?'\n"
-             "(no sound yet: the game\n"
-             "would freeze).\n"
+             "Sound %s. It plays slowed,\n"
+             "with gaps: the emulator runs\n"
+             "below the phone's real speed.\n"
              "No End/power key or network.",
              stop_reason ? stop_reason : paused ? "PAUSED (P to resume)" : "Running",
              g, mips,
-             g < 1.6 ? "Booting: home screen at ~1.6 G\n(about 2 minutes)" : "");
+             g < 2.2 ? "Booting: home screen at ~2.2 G\n(about 40 seconds)" : "",
+             muted ? "is muted (M)" : "is on");
     RECT r = {panel.left + 14, 14, panel.right - 10, panel.bottom - 10};
     DRAWTEXTPARAMS dtp = {sizeof dtp, 12, 0, 0, 0};
     DrawTextExA(dc, text, -1, &r, DT_LEFT | DT_EXPANDTABS | DT_TABSTOP, &dtp);
@@ -141,6 +192,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (lp & (1 << 30)) return 0;                                   /* auto-repeat */
         if (wp == 'P') { paused = !paused; InvalidateRect(hwnd, NULL, FALSE); return 0; }
         if (wp == VK_F12) { save_screenshot(); return 0; }
+        if (wp == 'M') { muted = !muted; if (muted && wave_out) waveOutReset(wave_out); InvalidateRect(hwnd, NULL, FALSE); return 0; }
         key_event((int)wp, 1);
         return 0;
     case WM_KEYUP: case WM_SYSKEYUP:
@@ -182,6 +234,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
                     "(no images, games or fonts). Build it with tools\\make_fat.py.", "T369 emulator", MB_ICONWARNING);
     t369_set_sim(emu, true);
     t369_set_fake_audio(emu, true);
+    t369_set_audio_out(emu, on_pcm, NULL);
+    t369_set_fast(emu, true);
 
     WNDCLASSA wc = {0};
     wc.lpfnWndProc = wndproc; wc.hInstance = inst; wc.lpszClassName = "T369Emu";
