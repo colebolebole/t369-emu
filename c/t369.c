@@ -88,11 +88,13 @@ struct t369 {
     uint32_t de_status, dma_status; uint64_t de_due, dma_due;
     uint32_t sub_pending;
     uint64_t frames_composed;        /* display sequencer runs (frames sent to the panel) */
+    uint64_t audio_faked;            /* HAU requests answered by on_audio_send */
     uint64_t prof_from; uint32_t *prof;   /* block counts per 64 KB region from clock prof_from */           /* secondary interrupt controller 0x50290000: line k = handler 32+k */
 
     /* devices */
     i2c_bus i2c[2];
     regfile_slave pmu;
+    regfile_slave i2c_dev[3];       /* other chips on I2C bus 0 (0x68, 0x4D, 0x25), modelled as plain register files */
     t369_pmu_access *pmu_log; size_t npmu, cappmu;
     char *uart[2]; size_t nuart[2];
     uint32_t dsp_reset_level; uint64_t dsp_boots;
@@ -912,6 +914,36 @@ void t369_print_profile(t369 *e, void *fp) {
         e->prof[best] = 0;
     }
 }
+/* ---- silent audio: the audio driver HAU (process 0x68, task 40) powers the audio hardware via
+ * the power chip and then needs the DSP to set up its audio path before it confirms
+ * MOBI_HAU_OPEN_REQ. The DSP is only a stand-in, so without help the open never completed: the
+ * general audio process GAUDIO and the melody service MEL (blocked since the boot melody) waited
+ * forever, and any Java game with sound on froze when it played its first sound.
+ * Requests that need the DSP are answered here, at the kernel's send function, by turning the
+ * request into HAU's success reply in place (sender 0x68, back to the requester, id + 1); HAU's own
+ * success replies are header-only messages (reply builder 0x202A7270). INIT and volume requests
+ * still go to the real HAU, which handles them without the DSP. Nothing is heard yet. */
+static bool hau_fake(uint32_t id) {
+    switch (id) {
+    case 0x6800: case 0x6828: case 0x6830: return false;     /* INIT, SET/GET_VOLUME: real HAU */
+    default: return (id & 0xFF00) == 0x6800 && (id & 7) == 0;  /* other HAU requests (…0 / …8) */
+    }
+}
+static void on_audio_send(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)uc; (void)addr; (void)size;
+    t369 *e = ud;
+    uint32_t from = rreg(e, UC_ARM_REG_R0), to = rreg(e, UC_ARM_REG_R1), id = rreg(e, UC_ARM_REG_R2);
+    if (to != 0x68 || from == 0x68 || !hau_fake(id)) return;
+    wreg(e, UC_ARM_REG_R0, 0x68);
+    wreg(e, UC_ARM_REG_R1, from);
+    wreg(e, UC_ARM_REG_R2, id + 1);
+    e->audio_faked++;
+}
+void t369_set_fake_audio(t369 *e, bool on) {
+    if (!on) return;
+    uc_hook h;
+    uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_audio_send, e, SEND_FN, SEND_FN + 1);
+}
 void t369_skip_function(t369 *e, uint32_t fn) {
     uc_hook h;
     uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_skip, e, fn & ~1u, (fn & ~1u) + 1);
@@ -1051,6 +1083,13 @@ t369 *t369_create(const char *fw_dir, const char **err) {
     e->i2c[0] = (i2c_bus){.emu = e, .base = 0x50405000, .irq = 28};
     e->i2c[1] = (i2c_bus){.emu = e, .base = 0x5040F000, .irq = 6};
     e->i2c[0].slaves[0x09] = &e->pmu;                                     /* power-management unit */
+    /* Without an ACK the firmware retried 0x68 forever and the audio driver (HAU, task 40) never
+     * finished MOBI_HAU_OPEN_REQ: its request to HECI (external-chip interface, process 78) stayed
+     * unanswered, MEL blocked behind it at the boot melody and every later sound request (Java's
+     * MOBI_MEL_MULTIPOLY_MELODY_REQ) froze its caller. Probably the audio codec/amplifier. */
+    e->i2c[0].slaves[0x68] = &e->i2c_dev[0];
+    e->i2c[0].slaves[0x4D] = &e->i2c_dev[1];
+    e->i2c[0].slaves[0x25] = &e->i2c_dev[2];
     scan_cp15(e);
     for (size_t i = 0; i < sizeof DEFAULT_SKIPS / sizeof DEFAULT_SKIPS[0]; i++) t369_skip_function(e, DEFAULT_SKIPS[i].addr);
     return e;
@@ -1141,6 +1180,7 @@ void t369_report(t369 *e, void *fp) {
             fprintf(f, "\n");
         }
     }
+    if (e->audio_faked) fprintf(f, "== audio: %llu HAU requests answered (silent)%c", (unsigned long long)e->audio_faked, 10);
     if (e->disk)
         fprintf(f, "== disk /a/ (FAT image, %u sectors): opens %llu, sectors read %llu, written %llu\n", e->disk_sectors,
                 (unsigned long long)e->disk_opens, (unsigned long long)e->disk_reads, (unsigned long long)e->disk_writes);

@@ -46,6 +46,8 @@ void t369_key(t369 *e, int row, int col, bool down);
 /* Insert a fake SIM card (GSM 11.11 model in sim.c; PIN disabled). Call before t369_run. */
 void t369_set_sim(t369 *e, bool on);
 void t369_print_sim_log(t369 *e, void *f);
+/* Answer the audio driver's DSP-dependent requests so sound requests complete (silently). */
+void t369_set_fake_audio(t369 *e, bool on);
 
 /* Profiling: count executed blocks per 64 KB region from emulated clock `clock` on. */
 void t369_profile_from(t369 *e, uint64_t clock);

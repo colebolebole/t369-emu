@@ -38,7 +38,8 @@ is held for at least 30 M instructions (~2 s) inside the phone, because its keyb
 debounces; a quick tap still registers. The UI is slow compared with the real phone.
 
 Java games: Menu → Media → Games and Apps → My games → pick one → Start. Answer **No** to
-Holdem's "Enable Sound?" (left soft key, F1); with sound on it freezes because audio isn't emulated.
+Holdem's "Enable Sound?" (left soft key, F1) and ✗ to COLLAPSE!'s (right soft key, F2): with sound on
+games freeze, because sound output isn't emulated yet. Midnight Pool 2 doesn't get past a white screen yet.
 
 ## Progress to a full working emulator on Android
 
@@ -53,15 +54,15 @@ Phone's file system         █████████████████�
 Fake SIM card               ██████████████████░░   90%  home screen, menus; no SIM toolkit, phone book is empty
 UI display (menus, screens) ██████████████████░░   90%  read from the screen buffer; frame interrupts fixed
 Keypad                      █████████████████░░░   85%  whole matrix mapped; End/power key and QWERTY slide missing
-Java games running          ████████████████░░░░   80%  Holdem plays (menus, table, betting); sound-on freezes it
+Java games running          ████████████████░░░░   80%  Holdem + COLLAPSE! play (sound off); Midnight Pool 2 stays white
 Java games on screen        ██████████████████░░   90%  shown from the composited frame buffer
 Speed (real time)           ████░░░░░░░░░░░░░░░░   20%  ~15M instr/s on a PC; boot to home ≈ 1.8 min
-Sound                       ░░░░░░░░░░░░░░░░░░░░    0%  not started (DSP is a stand-in)
+Sound                       ███░░░░░░░░░░░░░░░░░   15%  audio driver answered; playback needs the audio output path
 Network (fake GSM)          ░░░░░░░░░░░░░░░░░░░░    0%  stays on "Searching"; not needed for games
 Android app                 ░░░░░░░░░░░░░░░░░░░░    0%  C core is portable; needs Unicorn for Android + UI
 ```
 
-Next milestone: try the other two games, then sound (so games don't freeze with sound on).
+Next milestone: the audio output path (melody playback callbacks), then real sound on the PC.
 
 ## Status (2026-12-08)
 **The firmware boots to the T-Mobile home screen with a fake SIM card, and the phone can be
@@ -210,9 +211,29 @@ landscape. Default inputs are now `0xFFFFFDFF` (slide closed). `--gpio ffffffff`
   *Yes* to sound freezes the game at its menu (no audio hardware/DSP).
 - New diagnostics: `--profile-from CLOCK` (CPU time per 64 KB code region), `--trace-mem-reg R`.
 
+### Games and sound (sixth session)
+- **COLLAPSE!** runs: sound prompt (answer ✗, right soft key), loading bar, main menu, dialogs.
+  **Midnight Pool 2** shows the Java splash, then a white screen with its VM busy (probably
+  waiting on sound like the others; untested since the audio work below).
+- **Sound chain** (Java game → melody service MEL, process 0x0B, task 5 → general audio GAUDIO,
+  process 0x53 → audio driver HAU, process 0x68, task 40 → power chip via HECI, process 0x4E, and
+  the DSP). Found and fixed:
+  - I2C devices 0x68 (the **real-time clock**), 0x4D (likely the audio amplifier) and 0x25 never
+    acknowledged; they're now plain register files. The RTC now reads back the time it's set to.
+  - HAU's `MOBI_HAU_OPEN_REQ` needs the DSP, so it never completed: MEL blocked at the boot melody
+    and every later sound request (Java's `MOBI_MEL_MULTIPOLY_MELODY_REQ`) queued behind it.
+    `on_audio_send` (`c/t369.c`) now answers HAU's DSP-dependent requests (OPEN, CLOSE, UPDATE…)
+    with HAU's success reply in place; INIT and volume still go to the real HAU. MEL now runs.
+  - Still blocking: a game that plays a sound waits for the Yamaha sequencer's playback callbacks
+    (`MOBI_MEL_CBFUNC_IND`), which depend on the audio output (DSP) consuming the sound data. The
+    DSP interrupt (IRQ 19) callback is an empty stub because the DSP start-up is skipped.
+- Firmware chip: build tag `SYSOL_5210_PNX6511_EUROPE_LAB_MM` and a chip table (PCF5212/5213,
+  PNX5221/5230, PNX6511/6711…): NXP Nexperia "Sysol 5210" platform. The DSP core is not identified.
+
 ### Next
-Try COLLAPSE! and Midnight Pool 2; audio (so sound-on doesn't freeze games), the power/End key,
-QWERTY keyboard, a fake network, speed
+Find where melody/PCM data goes (DSP command or DMA), acknowledge it at the right pace so games
+with sound on run, then capture it (or the MIDI/SMAF files themselves) and play it on the PC.
+Then Midnight Pool 2, the power/End key, QWERTY keyboard, a fake network, speed
 
 ## Hardware worked out so far
 | Address | What |

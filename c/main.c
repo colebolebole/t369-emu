@@ -206,6 +206,7 @@ int main(int argc, char **argv) {
     }
     if (disk && !no_disk && !t369_set_disk_image(e, disk)) { fprintf(stderr, "cannot read disk image %s\n", disk); return 1; }
     t369_set_sim(e, !no_sim);
+    t369_set_fake_audio(e, true);
     t369_set_suppress_fatal(e, !keep_fatal);
     t369_set_stop_on_restart(e, stop_restart);
     for (int i = 0; i < nskip; i++) t369_skip_function(e, skips[i]);

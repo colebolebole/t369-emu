@@ -181,6 +181,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
         MessageBoxA(NULL, "disk\\tfs_a.img not found next to this program: the phone will boot without its files "
                     "(no images, games or fonts). Build it with tools\\make_fat.py.", "T369 emulator", MB_ICONWARNING);
     t369_set_sim(emu, true);
+    t369_set_fake_audio(emu, true);
 
     WNDCLASSA wc = {0};
     wc.lpfnWndProc = wndproc; wc.hInstance = inst; wc.lpszClassName = "T369Emu";
