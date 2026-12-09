@@ -5,6 +5,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include <unicorn/unicorn.h>
 
@@ -95,6 +96,7 @@ struct t369 {
     /* devices */
     i2c_bus i2c[2];
     regfile_slave pmu;
+    uint32_t rtc_base; uint64_t rtc_base_clock;   /* RTC (0x68) seconds at rtc_base_clock */
     regfile_slave i2c_dev[3];       /* other chips on I2C bus 0 (0x68, 0x4D, 0x25), modelled as plain register files */
     t369_pmu_access *pmu_log; size_t npmu, cappmu;
     char *uart[2]; size_t nuart[2];
@@ -144,6 +146,7 @@ struct t369 {
     FILE *fwlog; uint8_t msg_procs[32];  /* bitmap of process ids whose messages are logged */
     /* emulated DSP audio output (audio_tick) */
     double rs_phase; int16_t rs_prev[2]; bool rs_have;   /* resampler state (audio_emit) */
+    uint64_t tone_next, tone_due; int tone_phase; uint32_t tone_ms, tone_n; double tone_t; uint16_t tone_seg[4];  /* tone_tick */
     bool audio_out, aud_active, aud_armed; uint32_t dsp_irq, dsp_st, aud_target;
     uint64_t aud_next, aud_due, aud_periods, aud_frames, aud_underruns, aud_wait_since, aud_refires;
     uint32_t aud_pos, aud_ring, aud_size, aud_period, aud_rate, aud_ch;
@@ -266,14 +269,31 @@ static void pmu_logged(t369 *e, char rw, uint8_t reg, uint8_t v) {
     e->pmu_log = grow(e->pmu_log, &e->cappmu, e->npmu, sizeof *e->pmu_log);
     if (e->npmu < e->cappmu) e->pmu_log[e->npmu++] = (t369_pmu_access){e->clock, rw, reg, v};
 }
+/* The chip at 0x68 is the real-time clock: registers 0-3 are a 32-bit seconds counter (DS1672
+ * style; the firmware sets 0x495C0780 = 2009-01-01 00:00). It now counts with phone time, so the
+ * clock on the home screen moves; it used to stay at 12:00 forever. */
+static uint32_t rtc_now(t369 *e) {
+    return e->rtc_base + (uint32_t)((e->clock - e->rtc_base_clock) / T369_CLOCK_HZ);
+}
 static void slave_write(t369 *e, regfile_slave *s, uint8_t b) {
     if (s->first) { s->ptr = b; s->first = false; return; }
+    if (s == &e->i2c_dev[0] && s->ptr < 4) {               /* setting the clock */
+        uint32_t now = rtc_now(e);
+        memcpy(s->regs, &now, 4);
+        s->regs[s->ptr] = b;
+        memcpy(&e->rtc_base, s->regs, 4);
+        e->rtc_base_clock = e->clock;
+        s->ptr++;
+        return;
+    }
     s->regs[s->ptr] = b;
     if (s == &e->pmu) pmu_logged(e, 'w', s->ptr, b);
     s->ptr++;
 }
 static uint8_t slave_read(t369 *e, regfile_slave *s) {
+    if (s == &e->i2c_dev[0] && s->ptr < 4) { uint32_t now = rtc_now(e); memcpy(s->regs, &now, 4); }
     uint8_t v = s->regs[s->ptr];
+
     if (s == &e->pmu) pmu_logged(e, 'r', s->ptr, v);
     s->ptr++;
     return v;
@@ -308,10 +328,20 @@ static void i2c_tx(i2c_bus *b, uint32_t w) {
 }
 
 /* ----------------------------------------- device read/write -------------------------------- */
+/* the firmware keeps 0x1388 as the timer period (0x3001136C) and never writes the register */
+enum { TIMER_PERIOD = 0x1388 };
+static uint32_t v_period(t369 *e) { return stored(e, 0x5050100C) & 0xFFFF; }   /* timer period as written */
 static uint32_t dev_read(t369 *e, uint32_t a, uint32_t v) {
     switch (a) {
-    case 0x50501000: return (uint32_t)(e->clock / 4) & 0xFFFF;          /* free-running timer */
-    case 0x5050100C: return 0x4000;                                       /* timer wrap period /4 */
+    /* OS timer: counts up to 4 x the period in +0x0C (the firmware writes 5000: 20000 counts, one
+     * 4.615 ms GSM frame at 13 MHz / 3) and wraps with IRQ 20. The wrap is every 2^18 clock, so the
+     * count is scaled to that. (It used to count to 65535 whatever the period, so code that measures
+     * time inside a tick, or busy-waits on the counter, saw counts that don't exist on the phone.) */
+    case 0x50501000: {
+        uint32_t period = (v_period(e) ? v_period(e) : TIMER_PERIOD) * 4u;
+        return (uint32_t)((e->clock & 0x3FFFF) * period >> 18);
+    }
+    case 0x5050100C: return v_period(e) ? v_period(e) : TIMER_PERIOD;
     case 0x50403014: case 0x50404014: return 0x60;                        /* UART LSR: TX empty */
     case 0x5050402C: return v | 0x800;                                    /* sysctl ready handshake */
     case 0x50500000: case 0x50500014: return v | 0x10000;                 /* clock/PLL ready */
@@ -1157,6 +1187,64 @@ static void audio_tick(t369 *e) {
     e->aud_due += n ? (uint64_t)((double)(n / frame_bytes) * 1000.0 / e->aud_rate * CLOCK_PER_MS) : step_clock / 4;
     e->aud_next = e->aud_due;
 }
+/* ---- emulated DSP tone generator. Key beeps and other short tones are sequences of 8-byte
+ * segments played by the DSP: the ARM's tone driver (state at 0x3061D514: +0 sequence, +5 state)
+ * copies one segment to 0x60000062 and waits; when the DSP has played it, it sets bits 5 and 6 of
+ * 0x50505018 and raises IRQ 19, and the driver (0x202D0E68) loads the next segment or ends the tone.
+ * Without that event every tone hung until the melody service gave up after ~5 s, holding back the
+ * next sound. Here each segment is played (a beep for tone segments: first halfword 7) for its
+ * duration (last halfword, ms) and then reported done. */
+enum { TONE_STATE = 0x3061D519, TONE_SEG = 0x60000062 };
+/* Segment halfwords 1 and 2 are oscillator coefficients, Q14 cos(2*pi*f/8000) (0 = unused), as for a
+ * DSP running its tone generator at 8 kHz; 0x217D is ~1300 Hz (the key beep). */
+static double tone_freq(uint16_t c) {
+    if (!c || c >= 16384) return 0;
+    return acos(c / 16384.0) / (2 * 3.14159265358979) * 8000.0;
+}
+static void tone_beep(t369 *e, uint32_t ms, double f1, double f2) {
+    if (!e->pcm_fn || e->aud_active) return;            /* a stream is playing: don't interleave */
+    int16_t out[2 * 480];
+    uint32_t total = T369_AUDIO_RATE * ms / 1000;
+    for (uint32_t done = 0; done < total; ) {
+        uint32_t n = total - done < 480 ? total - done : 480;
+        for (uint32_t i = 0; i < n; i++) {
+            double t = (double)(done + i) / T369_AUDIO_RATE, env = 1.0;
+            double left = (double)(total - done - i) / T369_AUDIO_RATE;
+            if (t < 0.003) env = t / 0.003;
+            if (left < 0.005) env = left / 0.005;
+            double w = 2 * 3.14159265358979 * t, a = f2 > 0 ? 0.5 : 1.0;
+            int16_t v = (int16_t)(9000 * env * a * (sin(w * f1) + (f2 > 0 ? sin(w * f2) : 0)));
+            out[2 * i] = out[2 * i + 1] = v;
+        }
+        e->pcm_fn(e->pcm_ud, out, (int)n, 2, T369_AUDIO_RATE);
+        done += n;
+    }
+}
+static void tone_tick(t369 *e) {
+    uint8_t st = 0;
+    uc_mem_read(e->uc, TONE_STATE, &st, 1);
+    if (st < 1 || st > 3) { e->tone_phase = 0; e->tone_next = e->clock + 262144; return; }   /* states 1-3 = playing; poll once per OS tick */
+    if (e->tone_phase == 0) { e->tone_phase = 2; e->tone_due = e->clock + (uint64_t)(2 * CLOCK_PER_MS); }
+    if (e->clock < e->tone_due) { e->tone_next = e->tone_due; return; }
+    if (e->tone_phase == 1) {                              /* segment played: report it */
+        e->dsp_st |= 0x60;
+        t369_raise_irq(e, 19);
+        e->tone_phase = 2;
+        e->tone_due = e->clock + (uint64_t)(CLOCK_PER_MS / 2);   /* let the driver load the next one */
+    } else {                                               /* play the segment now in place */
+        uc_mem_read(e->uc, TONE_SEG, e->tone_seg, sizeof e->tone_seg);
+        uint32_t ms = e->tone_seg[3];
+        if (ms > 3000) ms = 3000;
+        double f1 = tone_freq(e->tone_seg[1]), f2 = tone_freq(e->tone_seg[2]);
+        if (e->tone_seg[0] == 7 && ms && (f1 > 0 || f2 > 0)) tone_beep(e, ms, f1 > 0 ? f1 : f2, f1 > 0 ? f2 : 0);
+        e->tone_n++;
+        if (e->fwlog) fprintf(e->fwlog, "%12llu DSP tone segment %04x %04x %04x %04x (state %u)%c", (unsigned long long)e->clock,
+                              e->tone_seg[0], e->tone_seg[1], e->tone_seg[2], e->tone_seg[3], st, 10);
+        e->tone_phase = 1;
+        e->tone_due = e->clock + (uint64_t)((ms ? ms : 2) * CLOCK_PER_MS);
+    }
+    e->tone_next = e->tone_due;
+}
 /* The DSP boot (0x202C0778) is skipped: there is no DSP core, and its busy-wait retries starved
  * every lower-priority task. Its last step installs the DSP interrupt handlers (IRQ 19: event
  * flags 0x202C2128; 20 and 21) and enables those sources; that tail (0x202C1BF8) still runs: the
@@ -1298,6 +1386,7 @@ static void idle_skip(t369 *e) {
     if (e->dma_due && e->dma_due < next) next = e->dma_due;
     if (e->de_due && e->de_due < next) next = e->de_due;
     if (e->audio_out && e->aud_next < next) next = e->aud_next;
+    if (e->audio_out && e->tone_next < next) next = e->tone_next;
     if (e->clock_limit && e->clock_limit < next) next = e->clock_limit;
     if (next <= e->clock + 1) return;
     e->idle_clock += next - 1 - e->clock;
@@ -1319,6 +1408,7 @@ static void on_block(uc_engine *uc, uint64_t addr64, uint32_t size, void *ud) {
     if (e->dma_due && e->clock >= e->dma_due) { e->dma_due = 0; e->dma_status |= 1; e->frames_composed++; e->sub_pending |= 1u << 8; t369_raise_irq(e, 10); }
     if (e->de_due && e->clock >= e->de_due) { e->de_due = 0; e->de_status |= 2; e->sub_pending |= 1u << 3; t369_raise_irq(e, 10); }
     if (e->audio_out && e->clock >= e->aud_next) audio_tick(e);
+    if (e->audio_out && e->clock >= e->tone_next) tone_tick(e);
     if (e->path_state == 1) {
         if (addr == e->path_ret && rreg(e, UC_ARM_REG_SP) >= e->path_sp) e->path_state = 2;
         else if (e->npath < 200000) {

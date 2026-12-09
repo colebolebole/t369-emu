@@ -65,12 +65,12 @@ Keypad                      █████████████████�
 Java games running          ████████████████░░░░   80%  Holdem + COLLAPSE! play (sound off); Midnight Pool 2 stays white
 Java games on screen        ██████████████████░░   90%  shown from the composited frame buffer
 Speed (real time)           ███████████████████░   95%  paced to real time; ~2x headroom in busy games, 6x overall
-Sound                       ████████████░░░░░░░░   60%  melodies + game music play (WAV/speakers); key tones, pause/resume missing
+Sound                       ███████████████░░░░░   75%  MIDI, MP3 (slow, gaps), key beeps; stream pause/resume missing
 Network (fake GSM)          ░░░░░░░░░░░░░░░░░░░░    0%  stays on "Searching"; not needed for games
 Android app                 ███████████░░░░░░░░░   55%  runs in real time on the Android emulator; real phone untested
 ```
 
-Next milestone: sound pause/resume in the audio port (Holdem's table), key tones, Midnight Pool 2.
+Next milestone: MP3 pacing and stream pause/resume in the audio port (Holdem's table), Midnight Pool 2.
 
 ## Status (2026-12-09)
 **The firmware boots to the T-Mobile home screen with a fake SIM card, and the phone can be
@@ -82,7 +82,7 @@ firmware. No fatal errors in a 5-billion-instruction session.
   doesn't exist) (`shots/sim/sim_sheet.png`). Without the fake SIM (`--no-sim`): "Insert SIM".
 - The phone's own files are served from a FAT image of its TFS package.
 - Not yet: network (GSM is a stand-in, so "Searching" forever), the power/End key (on the power
-  chip), the QWERTY keyboard (slide open), key tones. Speed: real time (boot to home ≈ 25 s).
+  chip), the QWERTY keyboard (slide open). Speed: real time (boot to home ≈ 25 s).
 
 ![boot](shots/contact_sheet.png)
 
@@ -300,8 +300,31 @@ found with a sampling profiler (symbolised from a linker map):
 - One new level-2 error at boot (`0xC1013700`, a state check in the network stack, processes
   0x3F/0x40) comes from the changed timing; it is suppressed like the others and boot is unaffected.
 
+### More sound (ninth session)
+- **Down** works (keypad matrix (1,3); it was mapped to (1,5)).
+- **Every stream is converted to 48 kHz stereo** (`audio_emit`, `T369_AUDIO_RATE`): MP3 ringtones
+  stream at 44.1 kHz, MIDI at 32 kHz; before, MP3s played slow and low on the PC window, the WAV
+  writer and Android.
+- **Key beeps**: the settings/menu beeps use the DSP's tone generator, which plays a list of 8-byte
+  segments: the ARM's tone driver (state `0x3061D514`) copies one to `0x60000062`, and the DSP
+  reports it played with bits 5+6 of `0x50505018` and IRQ 19 (handler `0x202D0E68`). `tone_tick`
+  now plays each segment (a sine beep; halfwords 1-2 are Q14 `cos(2*pi*f/8000)` oscillator
+  coefficients, 0x217D = 1300 Hz; halfword 3 = ms) and reports it. Before, every beep hung until
+  the melody service gave up after ~5 s, so a ringtone preview started 5 s late.
+- **MP3 ringtones** (Settings > Personalize > Sound settings > Incoming call > Ringtone) are
+  decoded on the ARM by the media player (process 0x75, `GAUDIO_PCM_PLAYBACK`) and play through the
+  same audio port. They still run ~25% long with gaps: the player refills only after the port's
+  buffer has run dry (a request from the port, polled every 14 ticks, says "no data needed" until
+  then). The exact cause is not found yet (not CPU: 75% idle; not the tick length).
+- **Clock chip**: the RTC at I2C 0x68 is a 32-bit seconds counter (DS1672 style; the firmware sets
+  2009-01-01) and now counts. The home screen still shows 12:00 because the firmware reads it only
+  at boot; what updates the display is not found yet. Power-chip interrupt status bit 6 (register
+  0x01, IRQ 0) is the power key: it shuts the phone down ("Goodbye!").
+- **OS timer** counter (`0x50501000`) counts to 4 x the period the firmware uses (0x1388: 20000
+  counts per 4.615 ms tick) instead of 65535.
+
 ### Next
-Stream pause/resume in the audio port, key tones, Midnight Pool 2, the power/End key, QWERTY
+MP3 pacing, stream pause/resume in the audio port, Midnight Pool 2, the power/End key, QWERTY
 keyboard and a fake network. Speed headroom for Android: rebuild Unicorn with the store-path fix.
 
 ## Hardware worked out so far
