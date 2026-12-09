@@ -55,19 +55,20 @@ Estimates as of 2026-12-09. "Full" means: the phone boots on an Android device a
 its UI and Java games show on screen, keys work, and the games are playable with sound.
 
 ```
-Overall                     ███████████████░░░░░  ~78%
+Overall                     ████████████████░░░░  ~82%
 
 Boot to home screen         ████████████████████  100%  animation, logo, home screen, no fatal errors
 Phone's file system         ██████████████████░░   90%  FAT image of the TFS package; writes not saved between runs
 Fake SIM card               ██████████████████░░   90%  home screen, menus; no SIM toolkit, phone book is empty
 UI display (menus, screens) ██████████████████░░   90%  read from the screen buffer; frame interrupts fixed
-Keypad                      █████████████████░░░   85%  whole matrix mapped; End/power key and QWERTY slide missing
-Java games running          ████████████████░░░░   80%  Holdem + COLLAPSE! play (sound off); Midnight Pool 2 stays white
+Keypad                      ██████████████████░░   90%  whole matrix mapped (Down fixed); End/power key and QWERTY slide missing
+Java games running          █████████████████░░░   85%  Holdem + COLLAPSE! play; with sound Holdem's table freezes; Midnight Pool 2 stays white
 Java games on screen        ██████████████████░░   90%  shown from the composited frame buffer
 Speed (real time)           ███████████████████░   95%  paced to real time; ~2x headroom in busy games, 6x overall
 Sound                       ███████████████░░░░░   75%  MIDI, MP3 (slow, gaps), key beeps; stream pause/resume missing
+Clock                       ██████████░░░░░░░░░░   50%  clock chip counts; home screen still shows 12:00
 Network (fake GSM)          ░░░░░░░░░░░░░░░░░░░░    0%  stays on "Searching"; not needed for games
-Android app                 ███████████░░░░░░░░░   55%  runs in real time on the Android emulator; real phone untested
+Android app                 ███████████████░░░░░   75%  runs in real time; works on a real phone; landscape and saved files missing
 ```
 
 Next milestone: MP3 pacing and stream pause/resume in the audio port (Holdem's table), Midnight Pool 2.
