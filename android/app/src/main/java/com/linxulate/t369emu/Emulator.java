@@ -75,19 +75,20 @@ final class Emulator implements Runnable {
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
                 .setAudioFormat(new AudioFormat.Builder().setSampleRate(Native.AUDIO_RATE)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                .setBufferSizeInBytes(Math.max(minBuf * 2, Native.AUDIO_RATE * 4 * 2 / 5))   // >= 400 ms
+                .setBufferSizeInBytes(Math.max(minBuf, Native.AUDIO_RATE * 4 / 10))   // ~100 ms
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build();
         int trackFrames = audio.getBufferSizeInFrames();
         // Sound path: native ring -> pending (Java) -> AudioTrack, writing only what fits so nothing
-        // is lost. A sound that starts from silence gets START_MS of silence in front, a cushion so
-        // thread scheduling jitter doesn't cut holes in it (a streaming AudioTrack that ran dry
-        // resumes by itself when data comes); above MAX_MS queued the oldest samples are dropped to
-        // keep the delay short. The queue depth also nudges the emulator's pacing (below), so the
-        // audio clock leads and the two never drift apart.
-        final int START_FRAMES = Native.AUDIO_RATE * 80 / 1000, MAX_FRAMES = Native.AUDIO_RATE * 300 / 1000;
+        // is lost. Android starts (and, after running dry, restarts) a streaming track only once its
+        // buffer is completely full, so a sound that starts from silence first fills the track with
+        // silence: it starts at once, with the track's ~100 ms as a cushion against scheduling
+        // jitter, and short sounds (key beeps) aren't left waiting. More than MAX_PENDING waiting on
+        // top of that is dropped (oldest first) to keep the delay short. The backlog also nudges the
+        // emulator's pacing (below), so the audio clock leads and the two never drift apart.
+        final int MAX_PENDING = Native.AUDIO_RATE * 200 / 1000;
         short[] pending = new short[Native.AUDIO_RATE * 2];       // 1 s of stereo samples
-        short[] silence = new short[START_FRAMES * 2];
+        short[] silence = new short[trackFrames * 2];
         int pendingN = 0;
         long framesWritten = 0, lastSoundT = 0, nudgeT = 0, lastHead = 0, headMovedT = 0;
         audio.play();
@@ -135,12 +136,12 @@ final class Emulator implements Runnable {
             if (head != lastHead) { lastHead = head; headMovedT = now; }
             long queued = framesWritten - head;
             if (queued < 0) queued = 0;
-            if (queued == 0 && got > 0 && pendingN == got) {                    // sound starts from silence
+            if (queued == 0 && pendingN > 0) {                                  // (re)start from silence: fill the track
                 int s = audio.write(silence, 0, silence.length, AudioTrack.WRITE_NON_BLOCKING);
                 if (s > 0) { framesWritten += s / 2; queued += s / 2; }
             }
-            if (queued + pendingN / 2 > MAX_FRAMES && pendingN > 0) {           // too much delay: drop oldest
-                int drop = Math.min(pendingN, (int) (queued + pendingN / 2 - MAX_FRAMES) * 2);
+            if (pendingN / 2 > MAX_PENDING) {                                   // too much delay: drop oldest
+                int drop = pendingN - MAX_PENDING * 2;
                 System.arraycopy(pending, drop, pending, 0, pendingN - drop);
                 pendingN -= drop;
             }
@@ -156,13 +157,14 @@ final class Emulator implements Runnable {
                 }
             }
             boolean soundIdle = now - lastSoundT > 30_000_000L;
-            // let the audio clock lead: keep 50-200 ms queued by running the phone up to 2 ms ahead of /
-            // behind the device clock every 50 ms (at most 4% off real speed) - only while the device
-            // is actually playing (its head moved lately; not when the output is stalled or gone)
+            // let the audio clock lead: keep the track at least half full and under ~80 ms waiting on
+            // top, by running the phone up to 2 ms ahead of / behind the device clock every 50 ms (at
+            // most 4% off real speed) - only while the device is actually playing (its head moved
+            // lately; not when the output is stalled or gone)
             if (!turbo && !muted && !soundIdle && now - headMovedT < 200_000_000L && now - nudgeT >= 50_000_000L) {
-                long ms = queued * 1000 / Native.AUDIO_RATE;
-                if (ms < 50) baseT -= 2_000_000L;
-                else if (ms > 200) baseT += 2_000_000L;
+                long total = queued + pendingN / 2;
+                if (total < trackFrames / 2) baseT -= 2_000_000L;
+                else if (total > trackFrames + Native.AUDIO_RATE * 80 / 1000) baseT += 2_000_000L;
                 nudgeT = now;
             }
 
