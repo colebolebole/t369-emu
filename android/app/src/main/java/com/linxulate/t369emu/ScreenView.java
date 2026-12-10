@@ -35,6 +35,16 @@ final class ScreenView extends View {
         postInvalidate();
     }
 
+    /** A copy of the phone's screen, scaled up `scale` times with sharp (nearest-neighbour) pixels. */
+    Bitmap snapshot(int scale) {
+        Bitmap copy;
+        synchronized (bitmap) { copy = bitmap.copy(Bitmap.Config.ARGB_8888, false); }
+        if (scale <= 1) return copy;
+        Bitmap big = Bitmap.createScaledBitmap(copy, copy.getWidth() * scale, copy.getHeight() * scale, false);
+        copy.recycle();
+        return big;
+    }
+
     void setMessage(String m) {
         message = m;
         postInvalidate();

@@ -42,6 +42,9 @@ makes it ring from any number you type (answer with F3 or Accept, or Reject), en
 the caller's side, and delivers text messages from a number or a name (up to 11 letters). On
 Android the same is under the **Network** button.
 
+**Screenshots on Android:** the **Screenshot** button saves the phone's screen as a sharp 720x960 PNG
+in the gallery (`Pictures/T369 Emulator`).
+
 **The phone remembers its settings.** Everything it keeps between power-ups (theme, wallpaper,
 ringtone, other settings, files) is saved to `phone_state.sav` next to the exe: 2 s after the
 phone last wrote to its storage, and when the window closes. It's loaded at the next start.

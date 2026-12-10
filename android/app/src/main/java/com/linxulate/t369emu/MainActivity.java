@@ -64,6 +64,7 @@ public final class MainActivity extends Activity implements Emulator.Listener {
         bar.addView(turboButton);
         bar.addView(muteButton);
         bar.addView(smallButton("Network", v -> networkMenu()));
+        bar.addView(smallButton("Screenshot", v -> screenshot()));
         Button importButton = smallButton("Import files", v -> pickFiles());
         importButton.setOnLongClickListener(v -> { confirmReset(); return true; });   // long press: reset the phone
         bar.addView(importButton);
@@ -239,6 +240,45 @@ public final class MainActivity extends Activity implements Emulator.Listener {
         runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_SHORT).show());
     }
 
+    // ---------------------------------------------------------------- screenshots
+    /** Saves the phone's screen (3x, 720x960 PNG) to Pictures/T369 Emulator in the gallery. */
+    private void screenshot() {
+        if (emu == null) { Toast.makeText(this, "Import the firmware first.", Toast.LENGTH_SHORT).show(); return; }
+        android.graphics.Bitmap shot = screen.snapshot(3);
+        String name = "T369_" + new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new java.util.Date()) + ".png";
+        try {
+            String where;
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                android.content.ContentValues cv = new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name);
+                cv.put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png");
+                cv.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/T369 Emulator");
+                cv.put(android.provider.MediaStore.Images.Media.IS_PENDING, 1);
+                Uri uri = getContentResolver().insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) throw new java.io.IOException("no media store");
+                try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                    if (out == null || !shot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)) throw new java.io.IOException("write failed");
+                }
+                cv.clear();
+                cv.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0);
+                getContentResolver().update(uri, cv, null, null);
+                where = "Pictures/T369 Emulator";
+            } else {                                   // Android 8-9: the app's own Pictures folder
+                File dir = new File(getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES), "");
+                dir.mkdirs();
+                File f = new File(dir, name);
+                try (OutputStream out = new FileOutputStream(f)) { shot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out); }
+                where = f.getParent();
+            }
+            screen.animate().alpha(0.3f).setDuration(60).withEndAction(() -> screen.animate().alpha(1f).setDuration(120));
+            Toast.makeText(this, "Screenshot saved: " + where + "/" + name, Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not save the screenshot: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        } finally {
+            shot.recycle();
+        }
+    }
+
     // ---------------------------------------------------------------- fake network
     private String lastCall = "+15551234567", lastSmsFrom = "+15551234567", lastSmsText = "";
 
@@ -388,6 +428,10 @@ public final class MainActivity extends Activity implements Emulator.Listener {
         b.setAllCaps(false);
         b.setFocusable(false);            // D-pad/Enter keys must reach the phone, not these buttons
         b.setOnClickListener(l);
+        b.setMinWidth(0); b.setMinimumWidth(0);
+        b.setPadding(4, b.getPaddingTop(), 4, b.getPaddingBottom());
+        b.setTextSize(14);
+        b.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));   // share the bar
         return b;
     }
 
