@@ -44,6 +44,8 @@
  *   --fw-log FILE         write the firmware's own debug trace output to FILE
  *   --msgs P,P,..         also log kernel messages to/from these process ids (hex) in the --fw-log file
  *   --wav FILE            write the sound the phone plays (emulated DSP output) to a WAV file
+ *   --load-state FILE     start from a saved phone state (settings, files; see t369_save_state)
+ *   --save-state FILE     save the phone state at the end of the run
  *   --exact               exact instruction-counted run slices (about 4x slower; adds hot-block statistics)
  */
 #define _CRT_SECURE_NO_WARNINGS
@@ -153,6 +155,7 @@ int main(int argc, char **argv) {
     const char *disk = NULL; int no_disk = 0, no_sim = 0, sim_log = 0;
     const char *fwlog_path = NULL; unsigned char msgp[64]; int nmsgp = 0;
     const char *wav_path = NULL; static wav_out wav; int fast = 1;
+    const char *load_state = NULL, *save_state = NULL;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -179,6 +182,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--no-sim")) no_sim = 1;
         else if (!strcmp(a, "--fw-log") && i + 1 < argc) fwlog_path = argv[++i];
         else if (!strcmp(a, "--wav") && i + 1 < argc) wav_path = argv[++i];
+        else if (!strcmp(a, "--load-state") && i + 1 < argc) load_state = argv[++i];
+        else if (!strcmp(a, "--save-state") && i + 1 < argc) save_state = argv[++i];
         else if (!strcmp(a, "--fast")) fast = 1;
         else if (!strcmp(a, "--exact")) fast = 0;
         else if (!strcmp(a, "--msgs") && i + 1 < argc) {
@@ -239,6 +244,10 @@ int main(int argc, char **argv) {
         if (probe) { fclose(probe); disk = default_disk; }
     }
     if (disk && !no_disk && !t369_set_disk_image(e, disk)) { fprintf(stderr, "cannot read disk image %s\n", disk); return 1; }
+    if (load_state) {
+        int r = t369_load_state(e, load_state);
+        printf("== phone state %s: %s%c", load_state, r > 0 ? "loaded" : r == 0 ? "no file" : "NOT loaded (unreadable, or other firmware/image)", 10);
+    }
     t369_set_sim(e, !no_sim);
     t369_set_fake_audio(e, true);
     if (wav_path && !(wav.f = fopen(wav_path, "wb"))) { fprintf(stderr, "cannot write %s%c", wav_path, 10); return 1; }
@@ -359,6 +368,7 @@ int main(int argc, char **argv) {
         FILE *f = fopen(logpath, "w");
         if (f) { t369_dump_access_log(e, f); fclose(f); }
     }
+    if (save_state) printf("== phone state %s %s%c", save_state, t369_save_state(e, save_state) ? "saved" : "NOT saved", 10);
     t369_destroy(e);
     return 0;
 }

@@ -91,6 +91,26 @@ JNIEXPORT void JNICALL Java_com_linxulate_t369emu_Native_key(JNIEnv *env, jclass
     t369_key(((handle *)(intptr_t)hp)->e, row, col, down);
 }
 
+/* Saved phone state (settings, theme, files): 1 loaded, 0 no file, -1 not usable. */
+JNIEXPORT jint JNICALL Java_com_linxulate_t369emu_Native_loadState(JNIEnv *env, jclass cls, jlong hp, jstring path) {
+    (void)cls;
+    const char *p = (*env)->GetStringUTFChars(env, path, NULL);
+    int r = t369_load_state(((handle *)(intptr_t)hp)->e, p);
+    (*env)->ReleaseStringUTFChars(env, path, p);
+    return r;
+}
+JNIEXPORT jboolean JNICALL Java_com_linxulate_t369emu_Native_saveState(JNIEnv *env, jclass cls, jlong hp, jstring path) {
+    (void)cls;
+    const char *p = (*env)->GetStringUTFChars(env, path, NULL);
+    bool ok = t369_save_state(((handle *)(intptr_t)hp)->e, p);
+    (*env)->ReleaseStringUTFChars(env, path, p);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jlong JNICALL Java_com_linxulate_t369emu_Native_storageWrites(JNIEnv *env, jclass cls, jlong hp) {
+    (void)env; (void)cls;
+    return (jlong)t369_storage_writes(((handle *)(intptr_t)hp)->e);
+}
+
 /* Moves queued audio samples (interleaved 16-bit stereo at T369_AUDIO_RATE) into buf[offset..];
  * returns how many (whole stereo frames only). */
 JNIEXPORT jint JNICALL Java_com_linxulate_t369emu_Native_readAudio(JNIEnv *env, jclass cls, jlong hp, jshortArray buf, jint offset) {

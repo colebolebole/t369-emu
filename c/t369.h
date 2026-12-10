@@ -39,6 +39,14 @@ void t369_set_gpio_inputs(t369 *e, uint32_t levels);
 /* Serve the phone's user file system (drive /a/) from a FAT image built by tools/make_fat.py,
  * replacing the XSR flash translation layer for that partition. Call before t369_run. */
 bool t369_set_disk_image(t369 *e, const char *path);
+/* Saved phone state: the parts of the NOR flash and the disk image the phone has changed (its
+ * settings, theme, files...). Load once after t369_set_disk_image and before running: returns 1 if
+ * applied, 0 if there is no save file, -1 if it is unreadable or for other firmware / another disk
+ * image (nothing applied). Save any time between runs; writes PATH.tmp, then replaces PATH. */
+int t369_load_state(t369 *e, const char *path);
+bool t369_save_state(t369 *e, const char *path);
+/* Counts the phone's storage writes: autosave when it changed and then stayed still for a while. */
+uint64_t t369_storage_writes(const t369 *e);
 
 /* Keypad matrix: press or release the key at (row, col), 0-7 each; raises the keypad IRQ. */
 void t369_key(t369 *e, int row, int col, bool down);

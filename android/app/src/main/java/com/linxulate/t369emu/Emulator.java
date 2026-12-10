@@ -23,18 +23,21 @@ final class Emulator implements Runnable {
         void onStopped(String reason);
     }
 
-    private final String fwDir, diskImage;
+    private final String fwDir, diskImage, statePath;
     private final ScreenView screen;
     private final Listener listener;
+    private long savedWrites;   // storage write count at the last save
     private final ConcurrentLinkedQueue<int[]> keyEvents = new ConcurrentLinkedQueue<>();
     private final long[] keyDownAt = new long[64];       // steps when pressed, index row*8+col
     private final boolean[] keyUpWanted = new boolean[64];
     private volatile boolean running = true, paused, turbo, muted;
     private Thread thread;
 
-    Emulator(String fwDir, String diskImage, ScreenView screen, Listener listener) {
+    /** statePath: the saved phone state (settings, theme, files), loaded at start and kept saved. */
+    Emulator(String fwDir, String diskImage, String statePath, ScreenView screen, Listener listener) {
         this.fwDir = fwDir;
         this.diskImage = diskImage;
+        this.statePath = statePath;
         this.screen = screen;
         this.listener = listener;
     }
@@ -61,6 +64,12 @@ final class Emulator implements Runnable {
         keyEvents.add(new int[] {row, col, down ? 1 : 0});
     }
 
+    private void saveState(long h) {
+        long w = Native.storageWrites(h);
+        if (statePath == null || w == savedWrites) return;
+        if (Native.saveState(h, statePath)) savedWrites = w;
+    }
+
     @Override
     public void run() {
         long h = Native.create(fwDir, diskImage);
@@ -68,6 +77,8 @@ final class Emulator implements Runnable {
             listener.onStopped("Could not start the emulator (firmware files unreadable?)");
             return;
         }
+        // A save for other firmware or another disk image is ignored (and replaced by the next save).
+        if (statePath != null) Native.loadState(h, statePath);
         double hz = Native.clockHz();
         int minBuf = AudioTrack.getMinBufferSize(Native.AUDIO_RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
         AudioTrack audio = new AudioTrack.Builder()
@@ -97,10 +108,18 @@ final class Emulator implements Runnable {
         long baseT = System.nanoTime(), baseClock = Native.clock(h);
         long statT = baseT, statClock = baseClock, busy = 0, lastFrame = 0;
         boolean wasPaused = false, wasTurbo = false;
+        long seenWrites = 0, seenWritesT = 0;
         String stopReason = null;
         while (running && stopReason == null) {
             long now = System.nanoTime();
-            if (paused) { wasPaused = true; SystemClock.sleep(30); continue; }
+            if (paused) {                                   // app in the background: save once
+                if (!wasPaused) saveState(h);
+                wasPaused = true; SystemClock.sleep(30); continue;
+            }
+            // autosave: the phone wrote to its storage and has been quiet for 2 s since
+            long sw = Native.storageWrites(h);
+            if (sw != seenWrites) { seenWrites = sw; seenWritesT = now; }
+            else if (sw != savedWrites && now - seenWritesT > 2_000_000_000L) saveState(h);
             if (wasPaused || turbo != wasTurbo) { baseT = now; baseClock = Native.clock(h); wasPaused = false; wasTurbo = turbo; }
 
             long steps = Native.steps(h);
@@ -180,6 +199,7 @@ final class Emulator implements Runnable {
         }
         audio.stop();
         audio.release();
+        saveState(h);
         Native.destroy(h);
         if (stopReason != null) listener.onStopped(stopReason);
     }

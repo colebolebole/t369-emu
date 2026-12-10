@@ -40,6 +40,17 @@ static int paused, shots;
 static double speed, load;
 static int turbo, resync;
 static const char *stop_reason;
+/* Saved phone state (settings, theme, files): phone_state.sav next to this program. Loaded at
+ * start, saved 2 s after the phone stops writing to its storage, and on exit. F9 forgets it. */
+static char state_path[MAX_PATH + 32];
+static const char *state_msg = "Settings and files are saved.";
+static int state_off;                /* F9: no more saving this run */
+static uint64_t state_writes;        /* storage write count at the last save */
+static void save_state(void) {
+    if (state_off || !emu || t369_storage_writes(emu) == state_writes) return;
+    if (t369_save_state(emu, state_path)) state_writes = t369_storage_writes(emu);
+    else state_msg = "Could not save the phone state!";
+}
 static char exe_dir[MAX_PATH];
 
 /* ---- sound: the phone's audio output (emulated DSP, t369_set_audio_out) played with waveOut.
@@ -186,16 +197,16 @@ static void paint(HWND hwnd) {
              "P\tPause\n"
              "M\tMute sound\n"
              "T\tTurbo (run unpaced)\n"
-             "F12\tScreenshot\n\n"
-             "Keys register after a short\n"
-             "hold (the phone debounces).\n"
+             "F12\tScreenshot\n"
+             "F9\tReset phone (forget saved state)\n\n"
+             "%s\n"
              "Java games: Menu > Media >\n"
              "Games and Apps > My games.\n"
-             "Sound %s.\n"
-             "No End/power key or network.",
+             "Sound %s.",
              stop_reason ? stop_reason : paused ? "PAUSED (P to resume)" : "Running",
              speed * 100, turbo ? " (TURBO)" : "", load * 100, g,
              g < 2.0 ? "Booting: home screen in ~25 s\n(T = turbo, much faster)" : "",
+             state_msg,
              muted ? "is muted (M)" : "is on");
     RECT r = {panel.left + 14, 14, panel.right - 10, panel.bottom - 10};
     DRAWTEXTPARAMS dtp = {sizeof dtp, 12, 0, 0, 0};
@@ -211,6 +222,14 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 'P') { paused = !paused; InvalidateRect(hwnd, NULL, FALSE); return 0; }
         if (wp == 'T') { turbo = !turbo; resync = 1; InvalidateRect(hwnd, NULL, FALSE); return 0; }
         if (wp == VK_F12) { save_screenshot(); return 0; }
+        if (wp == VK_F9) {
+            if (MessageBoxA(hwnd, "Forget the saved phone state (settings, theme, files)?\n\nThe phone keeps running as it is; "
+                            "the next start is a fresh phone.", "T369 emulator", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                remove(state_path); state_off = 1; state_msg = "Saved state forgotten: restart\nfor a fresh phone.";
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
         if (wp == 'M') { muted = !muted; if (muted && wave_out) { waveOutReset(wave_out); waveOutPause(wave_out); snd_running = 0; } InvalidateRect(hwnd, NULL, FALSE); return 0; }
         key_event((int)wp, 1);
         return 0;
@@ -251,6 +270,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     if (!t369_set_disk_image(emu, disk))
         MessageBoxA(NULL, "disk\\tfs_a.img not found next to this program: the phone will boot without its files "
                     "(no images, games or fonts). Build it with tools\\make_fat.py.", "T369 emulator", MB_ICONWARNING);
+    snprintf(state_path, sizeof state_path, "%s\\phone_state.sav", exe_dir);
+    int ls = t369_load_state(emu, state_path);
+    if (ls < 0) { state_msg = "Saved state not used (other\nfirmware or disk image); not saving."; state_off = 1; }
     t369_set_sim(emu, true);
     t369_set_fake_audio(emu, true);
     t369_set_audio_out(emu, on_pcm, NULL);
@@ -277,7 +299,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     MSG m;
     for (;;) {
         while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) {
-            if (m.message == WM_QUIT) { timeEndPeriod(1); t369_destroy(emu); return 0; }
+            if (m.message == WM_QUIT) { save_state(); timeEndPeriod(1); t369_destroy(emu); return 0; }
             TranslateMessage(&m); DispatchMessageA(&m);
         }
         QueryPerformanceCounter(&now);
@@ -319,6 +341,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
             t369_screen(emu, screen);
             InvalidateRect(hwnd, NULL, FALSE);
             UpdateWindow(hwnd);
+        }
+        {   /* autosave: the phone wrote to its storage and has been quiet for 2 s since */
+            static uint64_t seen; static DWORD seen_tick;
+            uint64_t w = t369_storage_writes(emu);
+            if (w != seen) { seen = w; seen_tick = GetTickCount(); }
+            else if (w != state_writes && GetTickCount() - seen_tick > 2000) save_state();
         }
         double span = (double)(now.QuadPart - stat_t.QuadPart) / freq.QuadPart;
         if (span > 0.5) {

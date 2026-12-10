@@ -28,4 +28,9 @@ final class Native {
     static native void key(long h, int row, int col, boolean down);
     /** Moves queued sound (interleaved 16-bit stereo, AUDIO_RATE) into buf from offset on; returns the sample count. */
     static native int readAudio(long h, short[] buf, int offset);
+    /** Saved phone state (settings, theme, files): 1 loaded, 0 no file, -1 not usable (other firmware/image). */
+    static native int loadState(long h, String path);
+    static native boolean saveState(long h, String path);
+    /** Counts the phone's storage writes (autosave when it changed and then stayed still). */
+    static native long storageWrites(long h);
 }

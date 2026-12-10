@@ -136,6 +136,11 @@ struct t369 {
     uint64_t restarts;
     /* user file system (TFS4 drive /a/) served from a FAT image in place of XSR STL vol 0 part 8 */
     uint8_t *disk; uint32_t disk_sectors; uint64_t disk_reads, disk_writes, disk_opens;
+    /* saved phone state (t369_save_state): 4 KB chunks of the NOR flash and the disk image changed
+     * since the firmware/image were loaded (or loaded from a save) */
+    uint8_t flash_dirty[FLASH_SIZE / 4096], *disk_dirty;
+    uint64_t storage_writes;
+    uint32_t disk_id, fw_id;
     /* fake SIM card answering the SIM access process (SAP) in place of the card driver (SMCPROC) */
     sim_card *sim; uint32_t sim_lr, sim_builder;
     struct { uint8_t hdr[5]; uint16_t sw; } sim_log[64]; size_t nsim_log;
@@ -688,9 +693,15 @@ static void nor_on_write(uc_engine *uc, uc_mem_type t, uint64_t addr64, int size
 /* The flash is mapped read-only straight onto e->flash, so a trapped write is stored in that buffer
  * directly (Unicorn won't write a read-only region, and calling it from inside its store path
  * crashes). Restores and erases in the command model use the buffer the same way. */
+static void mark_flash(t369 *e, uint32_t off, uint32_t len) {         /* for t369_save_state */
+    if (!len || off >= FLASH_SIZE) return;
+    if (len > FLASH_SIZE - off) len = FLASH_SIZE - off;
+    for (uint32_t c = off / 4096; c <= (off + len - 1) / 4096; c++) e->flash_dirty[c] = 1;
+    e->storage_writes++;
+}
 static void flash_store(t369 *e, uint32_t addr, const void *src, int size) {
     uint32_t off = addr - FLASH_BASE;
-    if (addr >= FLASH_BASE && off + (uint32_t)size <= FLASH_SIZE) memcpy(e->flash + off, src, (size_t)size);
+    if (addr >= FLASH_BASE && off + (uint32_t)size <= FLASH_SIZE) { memcpy(e->flash + off, src, (size_t)size); mark_flash(e, off, (uint32_t)size); }
     else uc_mem_write(e->uc, addr, src, (size_t)size);
 }
 static bool nor_on_write_prot(uc_engine *uc, uc_mem_type t, uint64_t addr, int size, int64_t value, void *ud) {
@@ -704,7 +715,7 @@ static void nor_on_read(uc_engine *uc, uc_mem_type t, uint64_t addr, int size, i
     t369 *e = ud;
     for (int i = e->nrestore - 1; i >= 0; i--) flash_store(e, e->restore[i].addr, e->restore[i].old, e->restore[i].size);
     e->nrestore = 0;
-    for (int i = 0; i < e->nerase; i++) { memset(e->flash + e->pending_erase[i], 0xFF, 0x20000); e->erases++; }
+    for (int i = 0; i < e->nerase; i++) { memset(e->flash + e->pending_erase[i], 0xFF, 0x20000); mark_flash(e, e->pending_erase[i], 0x20000); e->erases++; }
     e->nerase = 0;
     if (!e->program_next && e->read_hook_on) {
         uc_hook_del(uc, e->read_hooks[0]); uc_hook_del(uc, e->read_hooks[1]);
@@ -865,11 +876,91 @@ static void on_stl(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
         if (!ours || (uint64_t)r2 + r3 > e->disk_sectors) { stl_return(e, STL_ERR); return; }
         uint8_t *p = e->disk + (size_t)r2 * 512;
         if (addr == STL_READ) { uc_mem_write(uc, buf, p, (size_t)r3 * 512); e->disk_reads += r3; }
-        else { uc_mem_read(uc, buf, p, (size_t)r3 * 512); e->disk_writes += r3; }
+        else {
+            uc_mem_read(uc, buf, p, (size_t)r3 * 512); e->disk_writes += r3;
+            if (r3) for (uint32_t c = r2 / 8; c <= (r2 + r3 - 1) / 8; c++) e->disk_dirty[c] = 1;   /* 4 KB chunks */
+            e->storage_writes++;
+        }
         stl_return(e, 0); return;
     }
     }
 }
+static uint32_t fnv1a(const uint8_t *p, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
+    return h;
+}
+/* ---- saved phone state. Everything the phone keeps between power-ups (settings, themes, call
+ * logs, files) lives in two places: the NOR flash (its own small file systems / NV data) and drive
+ * /a/ (the FAT image). A save file holds just the 4 KB chunks of both that changed since the
+ * firmware and image were loaded: header "T369SAVE", version, firmware id, disk image id, disk
+ * sectors, chunk count; then per chunk u8 kind (0 = flash, 1 = disk), 3 pad bytes, u32 index,
+ * 4096 bytes; then "END!". Loading checks the ids, so a save is only applied to the same firmware
+ * and image. */
+enum { SAVE_CHUNK = 4096, SAVE_VERSION = 1 };
+bool t369_save_state(t369 *e, const char *path) {
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return false;
+    uint32_t nflash = FLASH_SIZE / SAVE_CHUNK, ndisk = e->disk ? (e->disk_sectors + 7) / 8 : 0, n = 0;
+    for (uint32_t i = 0; i < nflash; i++) n += e->flash_dirty[i];
+    for (uint32_t i = 0; i < ndisk; i++) n += e->disk_dirty[i];
+    uint32_t hdr[6] = {SAVE_VERSION, e->fw_id, e->disk_id, e->disk ? e->disk_sectors : 0, n, 0};
+    bool ok = fwrite("T369SAVE", 1, 8, f) == 8 && fwrite(hdr, 4, 5, f) == 5;
+    for (int kind = 0; kind < 2 && ok; kind++) {
+        uint32_t count = kind ? ndisk : nflash;
+        for (uint32_t i = 0; i < count && ok; i++) {
+            if (!(kind ? e->disk_dirty[i] : e->flash_dirty[i])) continue;
+            uint8_t head[8] = {(uint8_t)kind, 0, 0, 0};
+            memcpy(head + 4, &i, 4);
+            uint8_t chunk[SAVE_CHUNK];
+            const uint8_t *src = kind ? e->disk + (size_t)i * SAVE_CHUNK : e->flash + (size_t)i * SAVE_CHUNK;
+            size_t len = SAVE_CHUNK;
+            if (kind && ((size_t)i + 1) * SAVE_CHUNK > (size_t)e->disk_sectors * 512) {   /* image tail */
+                memset(chunk, 0, sizeof chunk); len = (size_t)e->disk_sectors * 512 - (size_t)i * SAVE_CHUNK;
+                memcpy(chunk, src, len); src = chunk;
+            }
+            ok = fwrite(head, 1, 8, f) == 8 && fwrite(src, 1, SAVE_CHUNK, f) == SAVE_CHUNK;
+        }
+    }
+    ok = ok && fwrite("END!", 1, 4, f) == 4;
+    ok = (fclose(f) == 0) && ok;
+    if (!ok) { remove(tmp); return false; }
+    remove(path);                                          /* Windows rename won't replace */
+    return rename(tmp, path) == 0;
+}
+int t369_load_state(t369 *e, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;                                      /* no save yet */
+    fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *b = size > 32 ? malloc((size_t)size) : NULL;
+    bool rd = b && fread(b, 1, (size_t)size, f) == (size_t)size;
+    fclose(f);
+    if (!rd) { free(b); return -1; }
+    uint32_t hdr[5]; memcpy(hdr, b + 8, sizeof hdr);
+    size_t need = 8 + 20 + (size_t)hdr[4] * (8 + SAVE_CHUNK) + 4;
+    if (memcmp(b, "T369SAVE", 8) || hdr[0] != SAVE_VERSION || (size_t)size != need || memcmp(b + need - 4, "END!", 4) ||
+        hdr[1] != e->fw_id || hdr[2] != e->disk_id || hdr[3] != (e->disk ? e->disk_sectors : 0)) { free(b); return -1; }
+    const uint8_t *p = b + 28;
+    for (uint32_t k = 0; k < hdr[4]; k++, p += 8 + SAVE_CHUNK) {     /* validate before touching anything */
+        uint32_t i; memcpy(&i, p + 4, 4);
+        if (p[0] > 1 || (p[0] == 0 && i >= FLASH_SIZE / SAVE_CHUNK) || (p[0] == 1 && i >= (e->disk_sectors + 7) / 8)) { free(b); return -1; }
+    }
+    p = b + 28;
+    for (uint32_t k = 0; k < hdr[4]; k++, p += 8 + SAVE_CHUNK) {
+        uint32_t i; memcpy(&i, p + 4, 4);
+        if (p[0] == 0) { memcpy(e->flash + (size_t)i * SAVE_CHUNK, p + 8, SAVE_CHUNK); e->flash_dirty[i] = 1; }
+        else {
+            size_t len = SAVE_CHUNK, end = (size_t)e->disk_sectors * 512;
+            if ((size_t)i * SAVE_CHUNK + len > end) len = end - (size_t)i * SAVE_CHUNK;
+            memcpy(e->disk + (size_t)i * SAVE_CHUNK, p + 8, len); e->disk_dirty[i] = 1;
+        }
+    }
+    free(b);
+    return 1;
+}
+uint64_t t369_storage_writes(const t369 *e) { return e->storage_writes; }
 bool t369_set_disk_image(t369 *e, const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
@@ -877,8 +968,11 @@ bool t369_set_disk_image(t369 *e, const char *path) {
     uint8_t *d = malloc((size_t)n);
     if (!d || fread(d, 1, (size_t)n, f) != (size_t)n) { free(d); fclose(f); return false; }
     fclose(f);
-    free(e->disk);
-    e->disk = d; e->disk_sectors = (uint32_t)(n / 512);
+    uint8_t *dirty = calloc((size_t)n / 4096 + 1, 1);
+    if (!dirty) { free(d); return false; }
+    free(e->disk); free(e->disk_dirty);
+    e->disk = d; e->disk_sectors = (uint32_t)(n / 512); e->disk_dirty = dirty;
+    e->disk_id = fnv1a(d, n < 0x100000 ? (size_t)n : 0x100000) ^ (uint32_t)n;   /* identifies the image for saves */
     static const uint32_t fns[] = {STL_INIT, STL_OPEN, STL_CLOSE, STL_READ, STL_WRITE, STL_DELETE};
     for (size_t i = 0; i < sizeof fns / sizeof fns[0]; i++) {
         uc_hook h;
@@ -1589,6 +1683,7 @@ t369 *t369_create(const char *fw_dir, const char **err) {
     if (!boot || !mainimg || MAIN_OFFSET + mlen > FLASH_SIZE) { free(boot); free(mainimg); *err = "cannot read firmware"; t369_destroy(e); return NULL; }
     memcpy(e->flash, boot, blen); memcpy(e->flash + MAIN_OFFSET, mainimg, mlen);
     e->boot_len = blen; e->main_len = mlen;
+    e->fw_id = fnv1a(e->flash + MAIN_OFFSET, mlen < 0x100000 ? mlen : 0x100000) ^ mlen;   /* identifies the firmware for saves */
     free(boot); free(mainimg);
     /* Patch: USB stack's "no matching configuration" fatal call -> two Thumb NOPs. */
     static const uint8_t nop2[4] = {0xC0, 0x46, 0xC0, 0x46};
@@ -1654,7 +1749,7 @@ void t369_destroy(t369 *e) {
     if (e->flash) aligned_free_4k(e->flash);
     if (e->ram) aligned_free_4k(e->ram);
     free(e->log); free(e->blocks); free(e->faults); free(e->pmu_log);
-    free(e->nand_main); free(e->nand_spare); free(e->disk); free(e->path); free(e->prof); sim_destroy(e->sim);
+    free(e->nand_main); free(e->nand_spare); free(e->disk); free(e->disk_dirty); free(e->path); free(e->prof); sim_destroy(e->sim);
     free(e);
 }
 

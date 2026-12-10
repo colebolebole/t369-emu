@@ -63,7 +63,9 @@ public final class MainActivity extends Activity implements Emulator.Listener {
         muteButton = smallButton("Mute", v -> toggleMute());
         bar.addView(turboButton);
         bar.addView(muteButton);
-        bar.addView(smallButton("Import files", v -> pickFiles()));
+        Button importButton = smallButton("Import files", v -> pickFiles());
+        importButton.setOnLongClickListener(v -> { confirmReset(); return true; });   // long press: reset the phone
+        bar.addView(importButton);
         root.addView(bar);
 
         screen = new ScreenView(this);
@@ -190,6 +192,22 @@ public final class MainActivity extends Activity implements Emulator.Listener {
 
     private File fwDir() { return new File(getFilesDir(), "firmware"); }
     private File diskFile() { return new File(getFilesDir(), "tfs_a.img"); }
+    /** The phone's saved settings, theme and files (see Emulator). */
+    private File stateFile() { return new File(getFilesDir(), "phone_state.sav"); }
+
+    private void confirmReset() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Reset phone?")
+                .setMessage("Forget the phone's saved settings, theme and files, and restart it fresh.")
+                .setPositiveButton("Reset", (d, w) -> {
+                    if (emu != null) emu.stop();     // saves on the way out, so delete afterwards
+                    emu = null;
+                    stateFile().delete();
+                    startEmulator();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
 
     private void startEmulator() {
         for (String n : NEEDED)
@@ -198,7 +216,7 @@ public final class MainActivity extends Activity implements Emulator.Listener {
                 return;
             }
         screen.setMessage(diskFile().isFile() ? null : "(no tfs_a.img: the phone\nboots without its files)");
-        emu = new Emulator(fwDir().getPath(), diskFile().isFile() ? diskFile().getPath() : null, screen, this);
+        emu = new Emulator(fwDir().getPath(), diskFile().isFile() ? diskFile().getPath() : null, stateFile().getPath(), screen, this);
         emu.start();
         if (diskFile().isFile()) screen.setMessage(null);
     }

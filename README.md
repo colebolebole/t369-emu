@@ -34,6 +34,11 @@ as the first argument), and for the file system image in `disk\tfs_a.img`.
 | P / F12 | Pause / save a screenshot (`screenshot_NNN.bmp` next to the exe) |
 | M | Mute / unmute sound |
 | T | Turbo: run as fast as the PC can (unpaced) |
+| F9 | Reset the phone: forget its saved settings and files (fresh phone on the next start) |
+
+**The phone remembers its settings.** Everything it keeps between power-ups (theme, wallpaper,
+ringtone, other settings, files) is saved to `phone_state.sav` next to the exe: 2 s after the
+phone last wrote to its storage, and when the window closes. It's loaded at the next start.
 
 The phone runs **at its real speed**: the window paces the emulated clock to the PC's, so the
 home screen (with the T-Mobile start-up melody) appears after about 25 seconds, as on the phone,
@@ -43,11 +48,9 @@ games run at their real speed and sound plays without gaps. The panel shows the 
 inside the phone, because its keyboard task debounces; a quick tap still registers.
 
 Java games: Menu → Media → Games and Apps → My games → pick one → Start.
-- **Holdem**: "Enable Sound?" has *No* on the left (F1) and *Yes* on the right (F2). With sound on,
-  the menu music plays and the nickname screen works, but the step after it (the table pauses and
-  resumes the music) still freezes; answer *No* to play a full game.
-- **COLLAPSE!**: ✓ (F1) or ✗ (F2) both work now; it plays its jingle, then the menu is silent.
-- **Midnight Pool 2** still stops on a white screen after the Java logo (not a sound problem).
+- **Holdem**: "Enable Sound?" has *No* on the left (F1) and *Yes* on the right (F2); both work.
+- **COLLAPSE!**: ✓ (F1) or ✗ (F2) both work; it plays its jingle, then the menu is silent.
+- **Midnight Pool 2**: Gameloft logo, "Do you want sound?" (Yes plays its music), title, menu.
 
 ## Progress to a full working emulator on Android
 
@@ -58,7 +61,7 @@ its UI and Java games show on screen, keys work, and the games are playable with
 Overall                     █████████████████░░░  ~87%
 
 Boot to home screen         ████████████████████  100%  animation, logo, home screen, no fatal errors
-Phone's file system         ██████████████████░░   90%  FAT image of the TFS package; writes not saved between runs
+Phone's file system         ████████████████████  100%  FAT image of the TFS package; settings and files saved between runs
 Fake SIM card               ██████████████████░░   90%  home screen, menus; no SIM toolkit, phone book is empty
 UI display (menus, screens) ██████████████████░░   90%  read from the screen buffer; frame interrupts fixed
 Keypad                      ██████████████████░░   90%  whole matrix mapped (Down fixed); End/power key and QWERTY slide missing
@@ -68,10 +71,10 @@ Speed (real time)           █████████████████�
 Sound                       ██████████████████░░   90%  MIDI, MP3 ringtones (gap-free), key beeps, game music with pause/resume
 Clock                       ██████████░░░░░░░░░░   50%  clock chip counts; home screen still shows 12:00
 Network (fake GSM)          ░░░░░░░░░░░░░░░░░░░░    0%  stays on "Searching"; not needed for games
-Android app                 ████████████████░░░░   80%  real time with ~2x less CPU; steadier sound; landscape and saved files missing
+Android app                 █████████████████░░░   85%  real time with ~2x less CPU; steadier sound; saves the phone state; landscape missing
 ```
 
-Next milestone: the home-screen clock, the power/End key, saving the phone's files between runs.
+Next milestone: the home-screen clock and the power/End key.
 
 ## Status (2026-12-09)
 **The firmware boots to the T-Mobile home screen with a fake SIM card, and the phone can be
@@ -358,9 +361,21 @@ found with a sampling profiler (symbolised from a linker map):
   `--trace-from`, the fw-log shows DSP stream state changes, `ringtone_keys.txt` opens the ringtone
   preview.
 
+### Saved phone state (eleventh session)
+- **Settings, theme and files survive a restart** on the PC and on Android. The phone keeps them
+  in two places: its NOR flash (a boot writes ~17,000 programs there; settings such as Display
+  settings > Themes > Black are written at once) and drive `/a/` (the FAT image, ~4,300 sectors at
+  boot). The OneNAND is unused. The core marks the 4 KB chunks of both that change
+  (`mark_flash`, `STL_WRITE`); `t369_save_state` writes just those (~3 MB) and `t369_load_state`
+  applies them before the phone starts, if the save is for the same firmware and image (ids in the
+  header). A second boot from a save writes much less: the phone finds its storage set up.
+- PC window: `phone_state.sav` next to the exe, saved 2 s after the last storage write and on
+  exit; F9 forgets it. Android: `phone_state.sav` in the app's files, saved the same way, when the
+  app goes to the background and when it stops; **long-press "Import files"** to reset the phone.
+  CLI: `--load-state FILE`, `--save-state FILE`.
+
 ### Next
-The home-screen clock, the power/End key, saving the phone's files between runs, QWERTY keyboard
-and a fake network.
+The home-screen clock, the power/End key, QWERTY keyboard and a fake network.
 
 ## Phone specifications (what we've found so far)
 Everything here was read from the firmware package or found while emulating it; "probably"

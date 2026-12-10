@@ -39,3 +39,7 @@ android/app/src/main/jniLibs/
 third_party/unicorn-src-dl/
 third_party/unicorn-build-win/
 *.apk
+
+# Saved phone state (settings, theme, files) written by the emulators
+phone_state.sav
+phone_state.sav.tmp
