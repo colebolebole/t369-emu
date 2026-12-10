@@ -54,6 +54,14 @@ void t369_key(t369 *e, int row, int col, bool down);
 /* Insert a fake SIM card (GSM 11.11 model in sim.c; PIN disabled). Call before t369_run. */
 void t369_set_sim(t369 *e, bool on);
 void t369_print_sim_log(t369 *e, void *f);
+/* Fake GSM network (registration, incoming calls and texts), answered at the stack's CAPI interface.
+ * log (a FILE *, may be NULL) gets the requests and injected messages. Call before t369_run. */
+enum { T369_CALL_IDLE, T369_CALL_RINGING, T369_CALL_ACTIVE, T369_CALL_DIALING };
+void t369_set_network(t369 *e, bool on, void *log);
+bool t369_net_incoming_call(t369 *e, const char *number);   /* false if a call is already up */
+bool t369_net_remote_hangup(t369 *e);                       /* the other side ends the call */
+bool t369_net_sms(t369 *e, const char *from, const char *text);  /* from: digits or a name; UTF-8 text */
+int t369_net_call_state(const t369 *e, char *number, size_t n);  /* T369_CALL_*, number of the call */
 /* Answer the audio driver's DSP-dependent requests so sound requests complete (silently). */
 void t369_set_fake_audio(t369 *e, bool on);
 /* Write the firmware's debug trace lines (and kernel messages to/from the given process ids) to f. */

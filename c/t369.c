@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
+#include <time.h>
 #include <unicorn/unicorn.h>
 
 #ifdef _WIN32
@@ -144,6 +145,16 @@ struct t369 {
     /* fake SIM card answering the SIM access process (SAP) in place of the card driver (SMCPROC) */
     sim_card *sim; uint32_t sim_lr, sim_builder;
     struct { uint8_t hdr[5]; uint16_t sw; } sim_log[64]; size_t nsim_log;
+    /* fake GSM network at the CAPI interface (see "fake network" below) */
+    bool net_on, net_skip; int net_busy;
+    uint32_t net_save[4], net_lr, net_resume;
+    struct { uint16_t from, to, id, len; uint8_t d[400]; } net_q[16]; int net_qn;
+    int net_call;                     /* T369_CALL_* */
+    uint8_t net_call_id; char net_number[33];
+    uint64_t net_due, net_reg_due;        /* timed events: MO call answered; registration done */
+    int net_due_what, net_reg_to;
+    uint8_t net_sms_ref;
+    FILE *net_log;
     /* path recorder: blocks executed during one call of path_fn (diagnostics) */
     uint32_t path_fn, path_ret, path_sp; int path_state;   /* 0 idle, 1 recording, 2 done */
     struct { uint32_t addr, r0, r1, r2; } *path; size_t npath;
@@ -1206,6 +1217,375 @@ void t369_set_fw_log(t369 *e, void *fp, const uint8_t *procs, int nprocs) {
     for (int i = 0; i < nprocs; i++) e->msg_procs[procs[i] >> 3] |= (uint8_t)(1u << (procs[i] & 7));
     if (nprocs) uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_msg_log, e, SEND_FN, SEND_FN + 1);
 }
+/* ---- fake network. The service processes (SPN 0x31 network, SPC 0x32 calls, SPM 0x2C SMS)
+ * talk to the GSM stack through "CAPI" messages: SPN -> MMM (0x10) for registration, SPC/SPM ->
+ * CMR (0x19) for calls and SMS. CAPI payloads (at message +8) are packed fields, described per
+ * message id by tables the firmware builds at boot (decoder 0x202A3BE0): u8, u16 / u32 big-endian,
+ * or variable (length byte, or 0xFF + 16-bit length, then the bytes; length 0 = absent).
+ * Field lists (b = u8, h = u16, w = u32, v = variable):
+ *   CAPI_REG_REGISTRATION_CNF 0x1039  b bbbbbbb h b w h bb  (SPN reads them through the slot table
+ *       at 0x2123B7AC: f1 CS state, f2/f3 service, f10 PLMN (3 bytes, 24.008 order), f11 LAC)
+ *   CAPI_CALL_SETUP_IND 0x1A13  b vvvvvvvvvvvvv  f0 call id, f1 bearer capabilities (count, len, BC1
+ *       contents[, len, BC2]), f3 calling
+ *       party BCD number (24.008 10.5.4.9 contents), f5 called number, ...
+ *   incoming call: SETUP_IND -> phone: SETUP_RSP (call confirmed), ALERT_REQ (ringing), CONNECT_RSP
+ *       (answered) -> CONNECT_ACTIVE_IND 0x1A3B (b vv);  CAPI_CALL_DISCONNECT_IND/CNF 0x1A43/0x1A41  bbb v
+ *   CAPI_SMS_RECEIVE_IND 0x1C0B  b v  f1 = SMSC address + SMS-DELIVER TPDU (as stored on a SIM)
+ * Requests from the phone to MMM/CMR are caught at the kernel send function and answered; the request
+ * is dropped through a stub (free it, return 0) so this works even while an injection is under way.
+ * Messages are injected from the same hook: at any send, the message is allocated (0x208537E0),
+ * filled and sent from the stack process, then the interrupted send carries on. When the phone is
+ * idle (nothing sends), the idle task's loop (0x200A0BC8) does the same. */
+enum { ALLOC_FN = 0x208537E0, NET_IDLE = 0x200A0BC8, NET_T2 = 0x6000FF14, NET_T3 = 0x6000FF18, NET_FREE_STUB = 0x6000FF20,
+       P_MMM = 0x10, P_CMR = 0x19, P_SPM = 0x2C, P_SPN = 0x31, P_SPC = 0x32 };
+typedef struct { uint8_t d[400]; int n; } netbuf;
+static void nb_b(netbuf *b, unsigned v) { if (b->n < 400) b->d[b->n++] = (uint8_t)v; }
+static void nb_h(netbuf *b, unsigned v) { nb_b(b, v >> 8); nb_b(b, v); }
+static void nb_w(netbuf *b, uint32_t v) { nb_h(b, v >> 16); nb_h(b, v & 0xFFFF); }
+static void nb_v(netbuf *b, const uint8_t *p, int n) {
+    if (n < 255) nb_b(b, (unsigned)n); else { nb_b(b, 0xFF); nb_h(b, (unsigned)n); }
+    for (int i = 0; i < n; i++) nb_b(b, p[i]);
+}
+static void net_queue(t369 *e, int from, int to, int id, const netbuf *b) {
+    if (e->net_qn >= 16) return;
+    e->net_q[e->net_qn].from = (uint16_t)from; e->net_q[e->net_qn].to = (uint16_t)to;
+    e->net_q[e->net_qn].id = (uint16_t)id; e->net_q[e->net_qn].len = (uint16_t)b->n;
+    memcpy(e->net_q[e->net_qn].d, b->d, (size_t)b->n);
+    e->net_qn++;
+    if (e->net_log) fprintf(e->net_log, "%12llu NET queue %02x -> %02x id %04x (%d bytes)\n",
+                            (unsigned long long)e->clock, from, to, id, b->n);
+}
+/* digits ("+1555...") -> 24.008 BCD number contents: type octet [, 3a octet], swapped digits */
+static int bcd_number(const char *s, uint8_t *out, bool octet3a) {
+    int n = 0, nd = 0; bool intl = (*s == '+');
+    out[n++] = (uint8_t)((intl ? 0x11 : 0x01) | (octet3a ? 0 : 0x80));
+    if (octet3a) out[n++] = 0x83;                       /* presentation allowed, network provided */
+    for (const char *p = s; *p && nd < 40; p++) {
+        int d = (*p >= '0' && *p <= '9') ? *p - '0' : *p == '*' ? 10 : *p == '#' ? 11 : -1;
+        if (d < 0) continue;
+        if (nd & 1) out[n - 1] = (uint8_t)((out[n - 1] & 0x0F) | (d << 4)); else out[n++] = (uint8_t)(0xF0 | d);
+        nd++;
+    }
+    return n;
+}
+static void reg_cnf(t369 *e, int to) {
+    netbuf b = {0};
+    /* f0 result, f1 CS state, f2, f3, f4 PS state, f5, f6, f7, f8 (h), f9, f10 PLMN, f11 LAC, f12, f13 */
+    static const uint8_t f[10] = {0, 2, 0, 0, 2, 0, 0, 0, 0, 0};
+    for (int i = 0; i < 8; i++) nb_b(&b, f[i]);
+    nb_h(&b, 0);                                         /* f8 */
+    nb_b(&b, 0);                                         /* f9 */
+    nb_w(&b, 0x13006200);                                /* f10 PLMN 310-260 (T-Mobile US) */
+    nb_h(&b, 0x1234);                                    /* f11 LAC */
+    nb_b(&b, 0); nb_b(&b, 0);                            /* f12, f13 */
+    net_queue(e, P_MMM, to, 0x1039, &b);
+}
+/* Read field i (0-based) of a CAPI message in emulated memory; types as in the tables above. */
+static int capi_field(t369 *e, uint32_t msg, const char *types, int i, uint8_t *out, int max) {
+    uint32_t p = msg + 8;
+    for (int k = 0; types[k]; k++) {
+        uint8_t hd[3] = {0}; int len, skip;
+        uc_mem_read(e->uc, p, hd, 3);
+        switch (types[k]) {
+        case 'b': len = 1; skip = 0; break;
+        case 'h': len = 2; skip = 0; break;
+        case 'w': len = 4; skip = 0; break;
+        default:  if (hd[0] == 0xFF) { len = (hd[1] << 8) | hd[2]; skip = 3; } else { len = hd[0]; skip = 1; }
+        }
+        if (k == i) {
+            int n = len < max ? len : max;
+            uc_mem_read(e->uc, p + (uint32_t)skip, out, (size_t)n);
+            return n;
+        }
+        p += (uint32_t)(skip + len);
+    }
+    return -1;
+}
+static void call_connect(t369 *e) {
+    netbuf b = {0};
+    nb_b(&b, e->net_call_id); nb_v(&b, NULL, 0); nb_v(&b, NULL, 0);
+    net_queue(e, P_CMR, P_SPC, 0x1A3B, &b);
+    e->net_call = T369_CALL_ACTIVE;
+}
+/* A request from a service process to the stack: answer it. Returns true if handled (dropped). */
+static bool net_observe(t369 *e, uint32_t from, uint32_t to, uint32_t id, uint32_t msg) {
+    if (to != P_MMM && to != P_CMR) return false;
+    if (e->net_log) {
+        uint8_t raw[48] = {0}; uc_mem_read(e->uc, msg + 8, raw, sizeof raw);
+        fprintf(e->net_log, "%12llu NET request %02x -> %02x id %04x:", (unsigned long long)e->clock, from, to, id);
+        for (int i = 0; i < 48; i++) fprintf(e->net_log, " %02x", raw[i]);
+        fprintf(e->net_log, "\n");
+    }
+    netbuf b = {0};
+    switch (id) {
+    case 0x1038:                                         /* registration: "started" now, "registered" in
+                                                            ~3 s (the SIM start-up controller ACC waits for
+                                                            the start before it initialises SMS, contacts..) */
+        net_queue(e, P_MMM, (int)from, 0x1063, &b);
+        e->net_reg_due = e->clock + (uint64_t)(3 * T369_CLOCK_HZ); e->net_reg_to = (int)from;
+        return true;
+    case 0x1050: case 0x1078:                            /* SIM refresh, switch service */
+        {
+            reg_cnf(e, (int)from);
+            e->net_q[e->net_qn - 1].id = (uint16_t)(id + 1);
+            if (id != 0x1078) {                          /* REFRESH_CNF has no leading result byte */
+                memmove(e->net_q[e->net_qn - 1].d, e->net_q[e->net_qn - 1].d + 1, --e->net_q[e->net_qn - 1].len);
+            }
+        }
+        return true;
+    case 0x1040:                                         /* set PLMN mode -> same fields as STATE_IND */
+        reg_cnf(e, (int)from);
+        e->net_q[e->net_qn - 1].id = 0x1041;
+        memmove(e->net_q[e->net_qn - 1].d, e->net_q[e->net_qn - 1].d + 1, --e->net_q[e->net_qn - 1].len);
+        return true;
+    case 0x1018:                                         /* deregistration */
+        net_queue(e, P_MMM, (int)from, 0x1019, &b);
+        return true;
+    case 0x1A00:                                         /* alerting: the phone is ringing */
+    case 0x1C0C:                                         /* SMS received: acknowledged */
+    case 0x1A48: case 0x1A50:                            /* DTMF start/stop */
+        return true;
+    case 0x1A14:                                         /* SETUP_RSP: call confirmed (not answered yet) */
+        return true;
+    case 0x1A34:                                         /* CONNECT_RSP: the user answered */
+        if (e->net_call == T369_CALL_RINGING) call_connect(e);
+        return true;
+    case 0x1A40: {                                       /* DISCONNECT_REQ: the user hung up */
+        uint8_t f[3] = {0};
+        for (int i = 0; i < 3; i++) capi_field(e, msg, "bbbv", i, &f[i], 1);
+        nb_b(&b, f[0]); nb_b(&b, f[1]); nb_b(&b, f[2]); nb_v(&b, NULL, 0);
+        net_queue(e, P_CMR, (int)from, 0x1A41, &b);
+        e->net_call = T369_CALL_IDLE; e->net_due_what = 0;
+        return true;
+    }
+    case 0x1C00: {                                       /* SMS sent by the user: accepted */
+        nb_b(&b, 0); nb_b(&b, 0); nb_b(&b, ++e->net_sms_ref); nb_v(&b, NULL, 0);
+        net_queue(e, P_CMR, (int)from, 0x1C01, &b);
+        return true;
+    }
+    }
+    return false;
+}
+static void net_timers(t369 *e) {
+    if (e->net_reg_due && e->clock >= e->net_reg_due) { e->net_reg_due = 0; reg_cnf(e, e->net_reg_to); }
+    if (e->net_due_what && e->clock >= e->net_due) {
+        if (e->net_due_what == 1 && e->net_call == T369_CALL_DIALING) call_connect(e);
+        e->net_due_what = 0;
+    }
+}
+static void net_next(t369 *e);
+/* From the idle loop's block hook: deliver queued messages now. True if it took over the CPU. */
+static bool net_idle_inject(t369 *e) {
+    if (!e->net_on || e->net_busy) return false;
+    net_timers(e);
+    if (!e->net_qn) return false;
+    e->net_busy = 1; e->net_resume = NET_IDLE | 1;
+    e->net_save[0] = rreg(e, UC_ARM_REG_R0); e->net_save[1] = rreg(e, UC_ARM_REG_R1);
+    e->net_save[2] = rreg(e, UC_ARM_REG_R2); e->net_save[3] = rreg(e, UC_ARM_REG_R3);
+    e->net_lr = rreg(e, UC_ARM_REG_LR);
+    net_next(e);
+    return true;
+}
+static void net_next(t369 *e) {
+    if (e->net_qn) {
+        wreg(e, UC_ARM_REG_R0, 8u + e->net_q[0].len + 16u);
+        wreg(e, UC_ARM_REG_LR, NET_T2 | 1);
+        wreg(e, UC_ARM_REG_PC, ALLOC_FN | 1);
+        return;
+    }
+    e->net_busy = 0;
+    wreg(e, UC_ARM_REG_R0, e->net_save[0]); wreg(e, UC_ARM_REG_R1, e->net_save[1]);
+    wreg(e, UC_ARM_REG_R2, e->net_save[2]); wreg(e, UC_ARM_REG_R3, e->net_save[3]);
+    wreg(e, UC_ARM_REG_LR, e->net_lr);
+    if (e->net_resume) {                                 /* injected from the idle loop: back to it */
+        wreg(e, UC_ARM_REG_PC, e->net_resume);
+        e->net_resume = 0;
+    } else {                                             /* carry on with the interrupted send */
+        e->net_skip = true;
+        wreg(e, UC_ARM_REG_PC, SEND_FN | 1);
+    }
+}
+static void on_net_send(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)uc; (void)addr; (void)size;
+    t369 *e = ud;
+    if (e->net_skip) { e->net_skip = false; return; }
+    uint32_t from = rreg(e, UC_ARM_REG_R0) & 0xFF, to = rreg(e, UC_ARM_REG_R1) & 0xFF;
+    uint32_t id = rreg(e, UC_ARM_REG_R2) & 0xFFFF, msg = rreg(e, UC_ARM_REG_R3);
+    if (from == PROC_SAP && to == PROC_SMCPROC) return;  /* the fake SIM's */
+    net_timers(e);
+    if (msg && net_observe(e, from, to, id, msg)) {      /* answered: free the request, send() returns 0 */
+        wreg(e, UC_ARM_REG_R0, msg);
+        wreg(e, UC_ARM_REG_PC, NET_FREE_STUB | 1);
+        return;
+    }
+    if (e->net_busy || !e->net_qn) return;
+    e->net_busy = 1; e->net_resume = 0;                  /* deliver the queue first, then this send */
+    e->net_save[0] = rreg(e, UC_ARM_REG_R0); e->net_save[1] = rreg(e, UC_ARM_REG_R1);
+    e->net_save[2] = rreg(e, UC_ARM_REG_R2); e->net_save[3] = msg;
+    e->net_lr = rreg(e, UC_ARM_REG_LR);
+    net_next(e);
+}
+static void on_net_tramp(uc_engine *uc, uint64_t addr, uint32_t size, void *ud) {
+    (void)size;
+    t369 *e = ud;
+    if (!e->net_busy) return;
+    if (addr == NET_T2) {                                /* message allocated: fill and send it */
+        uint32_t m = rreg(e, UC_ARM_REG_R0);
+        if (!m) { memmove(&e->net_q[0], &e->net_q[1], sizeof e->net_q[0] * (size_t)--e->net_qn); net_next(e); return; }
+        uc_mem_write(uc, m + 8, e->net_q[0].d, e->net_q[0].len);
+        wreg(e, UC_ARM_REG_R0, e->net_q[0].from); wreg(e, UC_ARM_REG_R1, e->net_q[0].to);
+        wreg(e, UC_ARM_REG_R2, e->net_q[0].id); wreg(e, UC_ARM_REG_R3, m);
+        wreg(e, UC_ARM_REG_LR, NET_T3 | 1);
+        e->net_skip = true;                              /* our own send: don't look at it again */
+        wreg(e, UC_ARM_REG_PC, SEND_FN | 1);
+        return;
+    }
+    if (addr == NET_T3) {                                /* sent */
+        memmove(&e->net_q[0], &e->net_q[1], sizeof e->net_q[0] * (size_t)--e->net_qn);
+        net_next(e);
+    }
+}
+void t369_set_network(t369 *e, bool on, void *log) {
+    e->net_log = log;
+    if (!on || e->net_on) return;
+    e->net_on = true;
+    static const uint8_t bx_lr[2] = {0x70, 0x47};
+    for (uint32_t a = NET_T2; a <= NET_T3; a += 4) uc_mem_write(e->uc, a, bx_lr, 2);
+    /* Thumb stub: push {lr}; ldr r1, =MSG_FREE|1; blx r1; movs r0, #0; pop {pc} */
+    static const uint8_t stub[16] = {0x00, 0xB5, 0x02, 0x49, 0x88, 0x47, 0x00, 0x20, 0x00, 0xBD, 0x00, 0x00,
+                                     (MSG_FREE | 1) & 0xFF, (MSG_FREE >> 8) & 0xFF, (MSG_FREE >> 16) & 0xFF, MSG_FREE >> 24};
+    uc_mem_write(e->uc, NET_FREE_STUB, stub, sizeof stub);
+    uc_hook h;
+    uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_net_send, e, SEND_FN, SEND_FN + 1);
+    uc_hook_add(e->uc, &h, UC_HOOK_CODE, on_net_tramp, e, NET_T2, NET_T3 + 1);
+}
+bool t369_net_incoming_call(t369 *e, const char *number) {
+    if (!e->net_on || e->net_call != T369_CALL_IDLE || !number || !*number) return false;
+    netbuf b = {0}; uint8_t num[24];
+    /* bearer capability field: 1 (one BC), length, BC octet 3 = speech, full rate (SPC 0x20473CEC) */
+    static const uint8_t bc[3] = {0x01, 0x01, 0xA0};
+    e->net_call_id = (uint8_t)(e->net_call_id % 6 + 1);
+    nb_b(&b, e->net_call_id);
+    nb_v(&b, bc, 3);
+    static const uint8_t signal[1] = {0x40};            /* f2 signal "alerting on": without it SPC
+                                                            waits instead of ringing (0x204715A0) */
+    nb_v(&b, signal, 1);
+    nb_v(&b, num, bcd_number(number, num, true));        /* f3 calling party */
+    for (int i = 4; i < 14; i++) nb_v(&b, NULL, 0);
+    net_queue(e, P_CMR, P_SPC, 0x1A13, &b);
+    snprintf(e->net_number, sizeof e->net_number, "%s", number);
+    e->net_call = T369_CALL_RINGING;
+    return true;
+}
+bool t369_net_remote_hangup(t369 *e) {
+    if (!e->net_on || e->net_call == T369_CALL_IDLE) return false;
+    netbuf b = {0};
+    static const uint8_t cause[2] = {0xE0, 0x90};        /* public network, normal call clearing (16) */
+    nb_b(&b, e->net_call_id); nb_b(&b, 0); nb_b(&b, 16); nb_v(&b, cause, 2);
+    net_queue(e, P_CMR, P_SPC, 0x1A43, &b);
+    e->net_call = T369_CALL_IDLE; e->net_due_what = 0;
+    return true;
+}
+/* GSM 03.38 default alphabet (and its extension table, escape 0x1B): septets for code point c into
+ * out[]; returns 1 or 2, or 0 if the character isn't in it. */
+static const uint16_t GSM7[128] = {
+    '@', 0xA3, '$', 0xA5, 0xE8, 0xE9, 0xF9, 0xEC, 0xF2, 0xC7, '\n', 0xD8, 0xF8, '\r', 0xC5, 0xE5,
+    0x394, '_', 0x3A6, 0x393, 0x39B, 0x3A9, 0x3A0, 0x3A8, 0x3A3, 0x398, 0x39E, 0xFFFF, 0xC6, 0xE6, 0xDF, 0xC9,
+    ' ', '!', '"', '#', 0xA4, '%', '&', '\'', '(', ')', '*', '+', ',', '-', '.', '/',
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ':', ';', '<', '=', '>', '?',
+    0xA1, 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O',
+    'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 0xC4, 0xD6, 0xD1, 0xDC, 0xA7,
+    0xBF, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o',
+    'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 0xE4, 0xF6, 0xF1, 0xFC, 0xE0 };
+static int gsm7_seq(unsigned c, uint8_t out[2]) {
+    for (int i = 0; i < 128; i++) if (GSM7[i] == c) { out[0] = (uint8_t)i; return 1; }
+    static const struct { uint16_t c; uint8_t e; } ext[] = {
+        {'^', 0x14}, {'{', 0x28}, {'}', 0x29}, {'\\', 0x2F}, {'[', 0x3C}, {'~', 0x3D}, {']', 0x3E}, {'|', 0x40}, {0x20AC, 0x65} };
+    for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++)
+        if (ext[i].c == c) { out[0] = 0x1B; out[1] = ext[i].e; return 2; }
+    return 0;
+}
+static int gsm7_char(unsigned c) { uint8_t o[2]; return gsm7_seq(c, o) == 1 ? o[0] : -1; }
+static int utf8_next(const char **s) {
+    const unsigned char *p = (const unsigned char *)*s; int c = *p++, n = 0;
+    if (c >= 0xF0) { c &= 7; n = 3; } else if (c >= 0xE0) { c &= 15; n = 2; } else if (c >= 0xC0) { c &= 31; n = 1; }
+    while (n-- && (*p & 0xC0) == 0x80) c = (c << 6) | (*p++ & 0x3F);
+    *s = (const char *)p;
+    return c;
+}
+bool t369_net_sms(t369 *e, const char *from, const char *text) {
+    if (!e->net_on || !from || !*from || !text) return false;
+    uint8_t pdu[200]; int n = 0;
+    static const uint8_t smsc[8] = {7, 0x91, 0x21, 0x60, 0x13, 0x03, 0x00, 0xF4};   /* +12063130004 */
+    memcpy(pdu, smsc, 8); n = 8;
+    pdu[n++] = 0x04;                                     /* SMS-DELIVER, no more messages */
+    bool digits = true;
+    for (const char *p = from; *p; p++) if (!strchr("+0123456789*#", *p)) digits = false;
+    if (digits) {
+        uint8_t num[24]; int nb = bcd_number(from, num, false), nd = 0;
+        for (const char *p = from; *p; p++) if (*p != '+') nd++;
+        if (nd > 20) nd = 20, nb = 11;
+        pdu[n++] = (uint8_t)nd; pdu[n++] = (uint8_t)(num[0] | 0x80);
+        memcpy(pdu + n, num + 1, (size_t)(nb - 1)); n += nb - 1;
+    } else {                                             /* alphanumeric sender (up to 11 chars) */
+        uint8_t sep[11]; int ns = 0;
+        for (const char *p = from; *p && ns < 11; ) { int c = gsm7_char((unsigned)utf8_next(&p)); sep[ns++] = (uint8_t)(c < 0 ? '?' : c); }
+        int nbytes = (ns * 7 + 7) / 8;
+        pdu[n++] = (uint8_t)((ns * 7 + 3) / 4); pdu[n++] = 0xD0;
+        memset(pdu + n, 0, (size_t)nbytes);
+        for (int i = 0; i < ns; i++) for (int k = 0; k < 7; k++) if ((sep[i] >> k) & 1) pdu[n + (i * 7 + k) / 8] |= (uint8_t)(1 << ((i * 7 + k) % 8));
+        n += nbytes;
+    }
+    pdu[n++] = 0x00;                                     /* PID */
+    /* text: GSM 7-bit if every character fits (160 septets), else UCS-2 (70 characters) */
+    int cp[161], ncp = 0, nsep = 0; bool gsm = true; uint8_t sep[160];
+    for (const char *p = text; *p && ncp < 160; ) cp[ncp++] = utf8_next(&p);
+    for (int i = 0; i < ncp; i++) {
+        uint8_t o[2]; int k = gsm7_seq((unsigned)cp[i], o);
+        if (!k) { gsm = false; break; }
+        if (nsep + k > 160) break;
+        memcpy(sep + nsep, o, (size_t)k); nsep += k;
+    }
+    if (!gsm && ncp > 70) ncp = 70;
+    pdu[n++] = gsm ? 0x00 : 0x08;                        /* DCS */
+    time_t t = time(NULL); struct tm *tm = localtime(&t);
+    int f[6] = {tm->tm_year % 100, tm->tm_mon + 1, tm->tm_mday, tm->tm_hour, tm->tm_min, tm->tm_sec};
+    for (int i = 0; i < 6; i++) pdu[n++] = (uint8_t)((f[i] % 10) << 4 | f[i] / 10);
+    pdu[n++] = 0x00;                                     /* time zone */
+    if (gsm) {
+        int nbytes = (nsep * 7 + 7) / 8;
+        pdu[n++] = (uint8_t)nsep;
+        memset(pdu + n, 0, (size_t)nbytes);
+        for (int i = 0; i < nsep; i++)
+            for (int k = 0; k < 7; k++) if ((sep[i] >> k) & 1) pdu[n + (i * 7 + k) / 8] |= (uint8_t)(1 << ((i * 7 + k) % 8));
+        n += nbytes;
+    } else {
+        pdu[n++] = (uint8_t)(ncp * 2);
+        for (int i = 0; i < ncp; i++) { int c = cp[i] > 0xFFFF ? '?' : cp[i]; pdu[n++] = (uint8_t)(c >> 8); pdu[n++] = (uint8_t)c; }
+    }
+    /* SPM only takes incoming SMS in state a_spm_InitWithSmsPpMtAndIdle (0x21239ECC); without a real
+     * network its start-up ends in a_spm_InitWithoutSmsPpMt (0x21239D28). The kernel keeps a process's
+     * (current, previous) state at +4 of its block (pointer at 0x3003FF38 for SPM) and a copy at
+     * 0x3003FF30: move both over. */
+    uint32_t st[2] = {0}, blk = 0;
+    uc_mem_read(e->uc, 0x3003FF38, &blk, 4);
+    if (blk >= RAM_BASE && blk < RAM_BASE + RAM_SIZE - 12) {
+        uc_mem_read(e->uc, blk + 4, st, sizeof st);
+        if (st[0] == 0x21239D28) {
+            st[0] = st[1] = 0x21239ECC;
+            uc_mem_write(e->uc, blk + 4, st, sizeof st);
+            uc_mem_write(e->uc, 0x3003FF30, st, sizeof st);
+        }
+    }
+    netbuf b = {0};
+    nb_b(&b, 0); nb_v(&b, pdu, n);
+    net_queue(e, P_CMR, P_SPM, 0x1C0B, &b);
+    return true;
+}
+int t369_net_call_state(const t369 *e, char *number, size_t n) {
+    if (number && n) snprintf(number, n, "%s", e->net_number);
+    return e->net_call;
+}
 /* ---- emulated DSP audio output. The phone renders MIDI on the ARM (COMIDI, process 0x6C) and
  * the audio port (process 0x70) streams the PCM through a ring buffer that the DSP plays:
  *   stream state 0x30013B64: u16 +0 = 4 while playing; +0x10 = queue of buffer descriptors;
@@ -1614,7 +1994,7 @@ static void on_block(uc_engine *uc, uint64_t addr64, uint32_t size, void *ud) {
     uint32_t addr = (uint32_t)addr64;
     if (addr == FLASH_BASE + MAIN_OFFSET && !e->itcm_on) enable_itcm(e);
     if (e->count_blocks) count_block(e, addr);
-    if (addr == IDLE_LOOP && e->idle_skip) idle_skip(e);
+    if (addr == IDLE_LOOP && !net_idle_inject(e) && e->idle_skip) idle_skip(e);
     if (addr == 0 && e->clock > 0) {
         e->restarts++;
         if (e->stop_on_restart) { uc_emu_stop(uc); e->stop_reason = "jumped back to reset vector"; }

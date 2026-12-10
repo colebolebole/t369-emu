@@ -53,6 +53,105 @@ static void save_state(void) {
 }
 static char exe_dir[MAX_PATH];
 
+/* ---- fake network: Network menu (and F5 / F6 / F7) to make the phone ring from any number, end the
+ * call from the other side, or deliver a text message. Small input windows built from plain
+ * controls; the phone keeps running while they are open. */
+enum { ID_NET_CALL = 100, ID_NET_HANGUP, ID_NET_SMS, ID_DLG_NUMBER = 200, ID_DLG_TEXT, ID_DLG_INFO };
+static HWND main_wnd, net_dlg;
+static int net_dlg_sms;                         /* the open window: 0 = call, 1 = text */
+static wchar_t last_call[64] = L"+15551234567", last_sms_from[64] = L"+15551234567", last_sms_text[400];
+static char net_msg[160] = "";
+static void utf8_of(const wchar_t *w, char *out, int n) {
+    if (!WideCharToMultiByte(CP_UTF8, 0, w, -1, out, n, NULL, NULL)) out[0] = 0;
+}
+static LRESULT CALLBACK net_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK) {
+            wchar_t num[64], text[400]; char unum[256], utext[1600];
+            GetDlgItemTextW(hwnd, ID_DLG_NUMBER, num, 64);
+            utf8_of(num, unum, sizeof unum);
+            if (!unum[0]) { MessageBeep(MB_ICONWARNING); return 0; }
+            if (!net_dlg_sms) {
+                for (const char *c = unum; *c; c++)
+                    if (!strchr("+0123456789*# -()", *c)) {
+                        MessageBoxA(hwnd, "A caller number can only have digits (and + * #).", "Incoming call", MB_ICONWARNING);
+                        return 0;
+                    }
+                char digits[64]; int k = 0;                 /* drop spaces, dashes, brackets */
+                for (const char *c = unum; *c && k < 40; c++) if (!strchr(" -()", *c)) digits[k++] = *c;
+                digits[k] = 0;
+                lstrcpynW(last_call, num, 64);
+                if (t369_net_incoming_call(emu, digits)) snprintf(net_msg, sizeof net_msg, "Calling the phone from %s.", digits);
+                else snprintf(net_msg, sizeof net_msg, "A call is already up: hang it up first.");
+            } else {
+                GetDlgItemTextW(hwnd, ID_DLG_TEXT, text, 400);
+                utf8_of(text, utext, sizeof utext);
+                lstrcpynW(last_sms_from, num, 64); lstrcpynW(last_sms_text, text, 400);
+                snprintf(net_msg, sizeof net_msg, t369_net_sms(emu, unum, utext) ? "Text sent from %.60s." : "Could not send the text.", unum);
+            }
+            InvalidateRect(main_wnd, NULL, FALSE);
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (LOWORD(wp) == IDCANCEL) { DestroyWindow(hwnd); return 0; }
+        break;
+    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    case WM_DESTROY: net_dlg = NULL; SetForegroundWindow(main_wnd); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void open_net_dlg(int sms) {
+    if (net_dlg) DestroyWindow(net_dlg);
+    static int registered;
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    if (!registered) {
+        WNDCLASSW wc = {0};
+        wc.lpfnWndProc = net_dlg_proc; wc.hInstance = inst; wc.lpszClassName = L"T369NetDlg";
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW); wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        RegisterClassW(&wc); registered = 1;
+    }
+    net_dlg_sms = sms;
+    int w = 380, h = sms ? 300 : 190;
+    RECT mr; GetWindowRect(main_wnd, &mr);
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT r = {0, 0, w, h}; AdjustWindowRect(&r, style, FALSE);
+    net_dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"T369NetDlg", sms ? L"Send a text message to the phone" : L"Incoming call",
+                              style, mr.left + 60, mr.top + 80, r.right - r.left, r.bottom - r.top, main_wnd, NULL, inst, NULL);
+    HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    int y = 12;
+    HWND c;
+#define CTL(cls, text, st, x, yy, ww, hh, id) \
+    (c = CreateWindowExW(!wcscmp(cls, L"EDIT") ? WS_EX_CLIENTEDGE : 0, cls, text, WS_CHILD | WS_VISIBLE | (st), x, yy, ww, hh, net_dlg, (HMENU)(INT_PTR)(id), inst, NULL), \
+     SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE), c)
+    CTL(L"STATIC", sms ? L"From (a phone number, or a name of up to 11 letters):" : L"Caller's phone number:", 0, 12, y, w - 24, 16, -1);
+    y += 20;
+    HWND num = CTL(L"EDIT", sms ? last_sms_from : last_call, WS_TABSTOP | ES_AUTOHSCROLL, 12, y, w - 24, 22, ID_DLG_NUMBER);
+    SendMessageW(num, EM_LIMITTEXT, 40, 0);
+    y += 32;
+    if (sms) {
+        CTL(L"STATIC", L"Message (up to 160 characters; 70 if it has letters outside the basic set):", 0, 12, y, w - 24, 16, -1);
+        y += 20;
+        HWND t = CTL(L"EDIT", last_sms_text, WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 12, y, w - 24, 110, ID_DLG_TEXT);
+        SendMessageW(t, EM_LIMITTEXT, 160, 0);
+        y += 120;
+    } else {
+        CTL(L"STATIC", L"The phone rings: answer or reject it on the phone. Network > Caller hangs up (F6) "
+                       L"ends the call from the other side.", 0, 12, y, w - 24, 44, ID_DLG_INFO);
+        y += 50;
+    }
+    CTL(L"BUTTON", sms ? L"Send" : L"Call", WS_TABSTOP | BS_DEFPUSHBUTTON, w - 196, y, 88, 26, IDOK);
+    CTL(L"BUTTON", L"Cancel", WS_TABSTOP, w - 100, y, 88, 26, IDCANCEL);
+#undef CTL
+    ShowWindow(net_dlg, SW_SHOW);
+    SetFocus(num);
+    SendMessageW(num, EM_SETSEL, 0, -1);
+}
+static void net_hangup(void) {
+    snprintf(net_msg, sizeof net_msg, t369_net_remote_hangup(emu) ? "The caller hung up." : "There is no call to hang up.");
+    InvalidateRect(main_wnd, NULL, FALSE);
+}
+
 /* ---- sound: the phone's audio output (emulated DSP, t369_set_audio_out) played with waveOut.
  * 20 ms blocks; playback starts (and restarts after running dry) only with a cushion of
  * SND_START_BLOCKS queued, so scheduling jitter doesn't cut holes in the sound. Above SND_MAX_BLOCKS
@@ -175,8 +274,12 @@ static void paint(HWND hwnd) {
     SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(230, 230, 230));
     HFONT font = CreateFontA(16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
     HFONT old = SelectObject(dc, font);
-    char text[2048];
+    char text[2600], call[96], num[40];
     double g = t369_steps(emu) / 1e9;
+    int cs = t369_net_call_state(emu, num, sizeof num);
+    if (cs == T369_CALL_RINGING) snprintf(call, sizeof call, "Ringing: %s", num);
+    else if (cs == T369_CALL_ACTIVE) snprintf(call, sizeof call, "In a call with %s", num);
+    else snprintf(call, sizeof call, "No call");
     snprintf(text, sizeof text,
              "Samsung SGH-T369 emulator\n\n"
              "%s\n"
@@ -199,6 +302,11 @@ static void paint(HWND hwnd) {
              "T\tTurbo (run unpaced)\n"
              "F12\tScreenshot\n"
              "F9\tReset phone (forget saved state)\n\n"
+             "NETWORK (menu above)\n"
+             "F5\tIncoming call from a number\n"
+             "F6\tCaller hangs up\n"
+             "F7\tSend a text to the phone\n"
+             "%s.%s%s\n\n"
              "%s\n"
              "Java games: Menu > Media >\n"
              "Games and Apps > My games.\n"
@@ -206,6 +314,7 @@ static void paint(HWND hwnd) {
              stop_reason ? stop_reason : paused ? "PAUSED (P to resume)" : "Running",
              speed * 100, turbo ? " (TURBO)" : "", load * 100, g,
              g < 2.0 ? "Booting: home screen in ~25 s\n(T = turbo, much faster)" : "",
+             call, net_msg[0] ? "\n" : "", net_msg,
              state_msg,
              muted ? "is muted (M)" : "is on");
     RECT r = {panel.left + 14, 14, panel.right - 10, panel.bottom - 10};
@@ -218,6 +327,7 @@ static void paint(HWND hwnd) {
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
+        if (msg == WM_SYSKEYDOWN && (lp & (1 << 29))) break;           /* Alt+key: menu, Alt+F4 */
         if (lp & (1 << 30)) return 0;                                   /* auto-repeat */
         if (wp == 'P') { paused = !paused; InvalidateRect(hwnd, NULL, FALSE); return 0; }
         if (wp == 'T') { turbo = !turbo; resync = 1; InvalidateRect(hwnd, NULL, FALSE); return 0; }
@@ -230,12 +340,23 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        if (wp == VK_F5) { open_net_dlg(0); return 0; }
+        if (wp == VK_F6) { net_hangup(); return 0; }
+        if (wp == VK_F7) { open_net_dlg(1); return 0; }
         if (wp == 'M') { muted = !muted; if (muted && wave_out) { waveOutReset(wave_out); waveOutPause(wave_out); snd_running = 0; } InvalidateRect(hwnd, NULL, FALSE); return 0; }
         key_event((int)wp, 1);
         return 0;
     case WM_KEYUP: case WM_SYSKEYUP:
         key_event((int)wp, 0);
         return 0;
+    case WM_COMMAND:
+        if (LOWORD(wp) == ID_NET_CALL) open_net_dlg(0);
+        else if (LOWORD(wp) == ID_NET_HANGUP) net_hangup();
+        else if (LOWORD(wp) == ID_NET_SMS) open_net_dlg(1);
+        return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) for (size_t i = 0; i < NKEYS; i++) if (key_state[i].down) key_state[i].user_up = 1;
+        break;
     case WM_PAINT: paint(hwnd); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
@@ -277,6 +398,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     t369_set_fake_audio(emu, true);
     t369_set_audio_out(emu, on_pcm, NULL);
     t369_set_fast(emu, true);
+    t369_set_network(emu, true, NULL);
 
     WNDCLASSA wc = {0};
     wc.lpfnWndProc = wndproc; wc.hInstance = inst; wc.lpszClassName = "T369Emu";
@@ -284,9 +406,16 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     RegisterClassA(&wc);
     RECT r = {0, 0, T369_SCREEN_W * SCALE + PANEL_W, T369_SCREEN_H * SCALE};
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    AdjustWindowRect(&r, style, FALSE);
+    HMENU bar = CreateMenu(), netm = CreatePopupMenu();
+    AppendMenuA(netm, MF_STRING, ID_NET_CALL, "&Incoming call...\tF5");
+    AppendMenuA(netm, MF_STRING, ID_NET_HANGUP, "Caller &hangs up\tF6");
+    AppendMenuA(netm, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(netm, MF_STRING, ID_NET_SMS, "Send a &text message...\tF7");
+    AppendMenuA(bar, MF_POPUP, (UINT_PTR)netm, "&Network");
+    AdjustWindowRect(&r, style, TRUE);
     HWND hwnd = CreateWindowA("T369Emu", "Samsung SGH-T369 emulator", style, CW_USEDEFAULT, CW_USEDEFAULT,
-                              r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+                              r.right - r.left, r.bottom - r.top, NULL, bar, inst, NULL);
+    main_wnd = hwnd;
     ShowWindow(hwnd, show);
 
     /* Real-time pacing: the phone's clock follows the PC's (T369_CLOCK_HZ per second), so games run
@@ -300,6 +429,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     for (;;) {
         while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) { save_state(); timeEndPeriod(1); t369_destroy(emu); return 0; }
+            if (net_dlg && IsDialogMessageW(net_dlg, &m)) continue;
             TranslateMessage(&m); DispatchMessageA(&m);
         }
         QueryPerformanceCounter(&now);

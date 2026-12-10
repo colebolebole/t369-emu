@@ -57,12 +57,13 @@ public final class MainActivity extends Activity implements Emulator.Listener {
         status = new TextView(this);
         status.setTextColor(0xFFB0B0B0);
         status.setTextSize(12);
-        status.setPadding(16, 0, 0, 0);
-        bar.addView(status, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        status.setPadding(16, 4, 16, 0);
+        root.addView(status);                                     // own line: the buttons need the width
         turboButton = smallButton("Turbo", v -> toggleTurbo());
         muteButton = smallButton("Mute", v -> toggleMute());
         bar.addView(turboButton);
         bar.addView(muteButton);
+        bar.addView(smallButton("Network", v -> networkMenu()));
         Button importButton = smallButton("Import files", v -> pickFiles());
         importButton.setOnLongClickListener(v -> { confirmReset(); return true; });   // long press: reset the phone
         bar.addView(importButton);
@@ -231,6 +232,79 @@ public final class MainActivity extends Activity implements Emulator.Listener {
     public void onStatus(double speed, double load, long steps) {
         runOnUiThread(() -> status.setText(String.format(Locale.US, "Speed %.0f%%%s · CPU %.0f%% · %.2f G",
                 speed * 100, emu != null && emu.isTurbo() ? " turbo" : "", load * 100, steps / 1e9)));
+    }
+
+    @Override
+    public void onNetResult(String message) {
+        runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_SHORT).show());
+    }
+
+    // ---------------------------------------------------------------- fake network
+    private String lastCall = "+15551234567", lastSmsFrom = "+15551234567", lastSmsText = "";
+
+    private void networkMenu() {
+        if (emu == null) { Toast.makeText(this, "Import the firmware first.", Toast.LENGTH_SHORT).show(); return; }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Network")
+                .setItems(new String[] {"Incoming call…", "Caller hangs up", "Send a text message…"}, (d, which) -> {
+                    if (which == 0) callDialog();
+                    else if (which == 1) emu.netHangup();
+                    else smsDialog();
+                })
+                .show();
+    }
+
+    private android.widget.EditText field(String hint, String value, int type) {
+        android.widget.EditText e = new android.widget.EditText(this);
+        e.setHint(hint);
+        e.setText(value);
+        e.setInputType(type);
+        return e;
+    }
+
+    private LinearLayout dialogBox(View... views) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = (int) (20 * getResources().getDisplayMetrics().density);
+        box.setPadding(p, p / 2, p, 0);
+        for (View v : views) box.addView(v);
+        return box;
+    }
+
+    private void callDialog() {
+        android.widget.EditText num = field("Caller's phone number", lastCall, android.text.InputType.TYPE_CLASS_PHONE);
+        TextView note = new TextView(this);
+        note.setText("The phone rings: answer or reject it on the phone. Network > Caller hangs up ends it from the other side.");
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Incoming call")
+                .setView(dialogBox(num, note))
+                .setPositiveButton("Call", (d, w) -> {
+                    String n = num.getText().toString().replaceAll("[\\s()\\-]", "");
+                    if (!n.matches("[+]?[0-9*#]+")) { Toast.makeText(this, "A caller number can only have digits (and + * #).", Toast.LENGTH_LONG).show(); return; }
+                    lastCall = n;
+                    emu.netCall(n);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void smsDialog() {
+        android.widget.EditText from = field("From: a number, or a name (up to 11 letters)", lastSmsFrom, android.text.InputType.TYPE_CLASS_TEXT);
+        android.widget.EditText text = field("Message (up to 160 characters)", lastSmsText,
+                android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE | android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        text.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(160)});
+        text.setMinLines(3);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Send a text message to the phone")
+                .setView(dialogBox(from, text))
+                .setPositiveButton("Send", (d, w) -> {
+                    String f = from.getText().toString().trim();
+                    if (f.isEmpty()) { Toast.makeText(this, "Enter who it is from.", Toast.LENGTH_SHORT).show(); return; }
+                    lastSmsFrom = f; lastSmsText = text.getText().toString();
+                    emu.netSms(f, lastSmsText);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     @Override

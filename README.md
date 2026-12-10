@@ -35,6 +35,12 @@ as the first argument), and for the file system image in `disk\tfs_a.img`.
 | M | Mute / unmute sound |
 | T | Turbo: run as fast as the PC can (unpaced) |
 | F9 | Reset the phone: forget its saved settings and files (fresh phone on the next start) |
+| F5 / F6 / F7 | Network menu: incoming call from any number / the caller hangs up / send the phone a text |
+
+**Calls and texts.** The phone is on a fake T-Mobile network. The **Network** menu (F5, F6, F7)
+makes it ring from any number you type (answer with F3 or Accept, or Reject), ends the call from
+the caller's side, and delivers text messages from a number or a name (up to 11 letters). On
+Android the same is under the **Network** button.
 
 **The phone remembers its settings.** Everything it keeps between power-ups (theme, wallpaper,
 ringtone, other settings, files) is saved to `phone_state.sav` next to the exe: 2 s after the
@@ -58,7 +64,7 @@ Estimates as of 2026-12-09. "Full" means: the phone boots on an Android device a
 its UI and Java games show on screen, keys work, and the games are playable with sound.
 
 ```
-Overall                     █████████████████░░░  ~87%
+Overall                     ██████████████████░░  ~89%
 
 Boot to home screen         ████████████████████  100%  animation, logo, home screen, no fatal errors
 Phone's file system         ████████████████████  100%  FAT image of the TFS package; settings and files saved between runs
@@ -70,7 +76,7 @@ Java games on screen        █████████████████�
 Speed (real time)           ████████████████████  100%  paced to real time; ~5x headroom in busy games, ~15x overall
 Sound                       ██████████████████░░   90%  MIDI, MP3 ringtones (gap-free), key beeps, game music with pause/resume
 Clock                       ██████████░░░░░░░░░░   50%  clock chip counts; home screen still shows 12:00
-Network (fake GSM)          ░░░░░░░░░░░░░░░░░░░░    0%  stays on "Searching"; not needed for games
+Network (fake GSM)          ████████████░░░░░░░░   60%  registered; incoming calls and texts; no outgoing calls, no signal bars
 Android app                 █████████████████░░░   85%  real time with ~2x less CPU; steadier sound; saves the phone state; landscape missing
 ```
 
@@ -374,8 +380,37 @@ found with a sampling profiler (symbolised from a linker map):
   app goes to the background and when it stops; **long-press "Import files"** to reset the phone.
   CLI: `--load-state FILE`, `--save-state FILE`.
 
+### Fake network: incoming calls and texts (twelfth session)
+- **The phone registers on a fake T-Mobile network** (home screen shows "T-Mobile", not
+  "Searching") and can be **called from any number** and **sent texts**, from the PC window's
+  Network menu (F5/F6/F7), the Android app's Network button, or the CLI (`--net` with
+  `--at T:call:NUMBER`, `--at T:hangup:`, `--at T:sms:FROM:TEXT`).
+- How: the service processes (SPN 0x31 network, SPC 0x32 calls, SPM 0x2C SMS) talk to the GSM
+  stack in "CAPI" messages, sent to MMM (0x10) and CMR (0x19). Their fields are packed (u8, u16/u32
+  big-endian, or length-prefixed), laid out by tables the firmware builds at boot (decoder
+  `0x202A3BE0`; found with the `.def` file's message names and the state tables `{handler, next
+  state, message}`). The core (`t369.c`, "fake network") catches requests to MMM/CMR at the kernel
+  send function, drops them through a small stub (free, return 0), and answers; it injects its own
+  messages by allocating (`0x208537E0`) and sending them from the same hook, or from the idle loop
+  when nothing is sending.
+- Registration: `CAPI_REG_START_IND` at once, `CAPI_REG_REGISTRATION_CNF` (CS state 2, PLMN
+  310-260, LAC) 3 s later. Answering "registered" at once stalled the SIM start-up controller (ACC
+  waits for "started"), so SMS and contacts were never initialised ("Initializing" in Messages).
+- Incoming call: `CAPI_CALL_SETUP_IND` with the caller's number (24.008 BCD), a bearer capability
+  field (count, length, speech) and a "signal" field (without it SPC doesn't ring). The phone
+  answers SETUP_RSP (confirmed), ALERT_REQ (ringing); Accept sends CONNECT_RSP and gets
+  CONNECT_ACTIVE_IND; Reject or End sends DISCONNECT_REQ and gets DISCONNECT_CNF; "caller hangs up"
+  sends DISCONNECT_IND. The call screen, ringtone, in-call timer, "Call ended", missed calls and
+  call log all come from the phone itself.
+- Text: `CAPI_SMS_RECEIVE_IND` with an SMSC address + SMS-DELIVER PDU (GSM 7-bit with the
+  extension table, or UCS-2; alphanumeric senders; the PC's time as the timestamp). It is stored
+  in the inbox, with the popup, icon and tone.
+- Not yet: outgoing calls (dialling goes nowhere), signal bars, network time. Accented letters
+  (é, à, €) are sent correctly but don't show: the phone's fonts on this disk image don't seem to
+  have them.
+
 ### Next
-The home-screen clock, the power/End key, QWERTY keyboard and a fake network.
+The home-screen clock, the power/End key, QWERTY keyboard, outgoing calls.
 
 ## Phone specifications (what we've found so far)
 Everything here was read from the firmware package or found while emulating it; "probably"

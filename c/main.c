@@ -23,6 +23,7 @@
  *                         up down left right volup voldown);
  *                         --at N:keyup:K releases it. Hold keys ~30M steps: HKBD debounces for ~16M
  *   --no-sim              boot without the fake SIM card (\"Insert SIM\")
+ *   --net                 fake GSM network (registration; --at T:call:NUMBER, T:hangup:, T:sms:NUMBER:TEXT)
  *   --sim-log             list the SIM commands the phone sent
  *   --path FN             record every block executed during the first call of FN, with r0-r2
  *   --trace FN            log calls to function FN (hex) with r0-r3, caller, return value; repeatable
@@ -55,7 +56,7 @@
 #include <time.h>
 #include "t369.h"
 
-typedef struct { unsigned long long at; char kind; unsigned a, b; } event;
+typedef struct { unsigned long long at; char kind; unsigned a, b; const char *str; } event;
 
 static unsigned long long parse_count(const char *s) {
     char *end; double v = strtod(s, &end);
@@ -155,7 +156,7 @@ int main(int argc, char **argv) {
     const char *disk = NULL; int no_disk = 0, no_sim = 0, sim_log = 0;
     const char *fwlog_path = NULL; unsigned char msgp[64]; int nmsgp = 0;
     const char *wav_path = NULL; static wav_out wav; int fast = 1;
-    const char *load_state = NULL, *save_state = NULL;
+    const char *load_state = NULL, *save_state = NULL; int net = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -191,6 +192,7 @@ int main(int argc, char **argv) {
             while (*s && nmsgp < 64) { msgp[nmsgp++] = (unsigned char)strtoul(s, &s, 16); if (*s == ',') s++; else break; }
         }
         else if (!strcmp(a, "--sim-log")) sim_log = 1;
+        else if (!strcmp(a, "--net")) net = 1;
         else if (!strcmp(a, "--watch") && i + 1 < argc && nwatch < 8) {
             if (sscanf(argv[++i], "%x:%x", &watch_lo[nwatch], &watch_hi[nwatch]) == 2) { watch_hi[nwatch] += watch_lo[nwatch]; nwatch++; }
         }
@@ -220,6 +222,9 @@ int main(int argc, char **argv) {
                 else if (!strcmp(what, "gpio") && sscanf(rest, "%x", &ev[nev].a) == 1) ev[nev++].kind = 'g';
                 else if ((!strcmp(what, "key") || !strcmp(what, "keyup")) && key_pos(rest, &ev[nev].a, &ev[nev].b))
                     ev[nev++].kind = what[3] ? 'u' : 'k';
+                else if (!strcmp(what, "call")) { ev[nev].str = rest; ev[nev++].kind = 'c'; }
+                else if (!strcmp(what, "hangup")) ev[nev++].kind = 'h';
+                else if (!strcmp(what, "sms")) { ev[nev].str = rest; ev[nev++].kind = 's'; }
             }
         } else { fprintf(stderr, "unknown option %s (see source header for usage)\n", a); return 2; }
     }
@@ -253,11 +258,13 @@ int main(int argc, char **argv) {
     if (wav_path && !(wav.f = fopen(wav_path, "wb"))) { fprintf(stderr, "cannot write %s%c", wav_path, 10); return 1; }
     t369_set_audio_out(e, wav.f ? wav_pcm : NULL, &wav);
     t369_set_fast(e, fast);
+    FILE *lf = NULL;
     if (fwlog_path) {
-        FILE *lf = fopen(fwlog_path, "w");
+        lf = fopen(fwlog_path, "w");
         if (!lf) { fprintf(stderr, "cannot write %s%c", fwlog_path, 10); return 1; }
         t369_set_fw_log(e, lf, msgp, nmsgp);
     }
+    t369_set_network(e, net, lf);
     t369_set_suppress_fatal(e, !keep_fatal);
     t369_set_stop_on_restart(e, stop_restart);
     for (int i = 0; i < nskip; i++) t369_skip_function(e, skips[i]);
@@ -297,6 +304,15 @@ int main(int argc, char **argv) {
         else if (ev[i].kind == 'g') { t369_set_gpio_inputs(e, ev[i].a); printf("event @%llu: gpio inputs = %08x%c", ev[i].at, ev[i].a, 10); }
         else if (ev[i].kind == 'p') { t369_pmu_preset(e, (uint8_t)ev[i].a, (uint8_t)ev[i].b);
                                  printf("event @%llu: pmu reg %#04x = %#04x\n", ev[i].at, ev[i].a, ev[i].b); }
+        else if (ev[i].kind == 'c') printf("event @%llu: incoming call from %s: %s\n", ev[i].at, ev[i].str,
+                                           t369_net_incoming_call(e, ev[i].str) ? "ok" : "refused");
+        else if (ev[i].kind == 'h') printf("event @%llu: other side hangs up: %s\n", ev[i].at, t369_net_remote_hangup(e) ? "ok" : "no call");
+        else if (ev[i].kind == 's') {
+            char num[64]; const char *colon = strchr(ev[i].str, ':');
+            size_t L = colon ? (size_t)(colon - ev[i].str) : strlen(ev[i].str); if (L > 63) L = 63;
+            memcpy(num, ev[i].str, L); num[L] = 0;
+            printf("event @%llu: text from %s: %s\n", ev[i].at, num, t369_net_sms(e, num, colon ? colon + 1 : "") ? "ok" : "refused");
+        }
         else { t369_raise_irq(e, (int)ev[i].a); printf("event @%llu: raise IRQ %u\n", ev[i].at, ev[i].a); }
     }
     if (!stop && t369_steps(e) < steps) stop = t369_run(e, steps);

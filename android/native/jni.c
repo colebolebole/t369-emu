@@ -44,6 +44,7 @@ JNIEXPORT jlong JNICALL Java_com_linxulate_t369emu_Native_create(JNIEnv *env, jc
     t369_set_fake_audio(e, true);
     t369_set_audio_out(e, on_pcm, h);
     t369_set_fast(e, true);
+    t369_set_network(e, true, NULL);
     return (jlong)(intptr_t)h;
 }
 
@@ -105,6 +106,29 @@ JNIEXPORT jboolean JNICALL Java_com_linxulate_t369emu_Native_saveState(JNIEnv *e
     bool ok = t369_save_state(((handle *)(intptr_t)hp)->e, p);
     (*env)->ReleaseStringUTFChars(env, path, p);
     return ok ? JNI_TRUE : JNI_FALSE;
+}
+/* Fake network: incoming call from a number, the caller hangs up, a text message to the phone. */
+JNIEXPORT jboolean JNICALL Java_com_linxulate_t369emu_Native_netCall(JNIEnv *env, jclass cls, jlong hp, jstring number) {
+    (void)cls;
+    const char *n = (*env)->GetStringUTFChars(env, number, NULL);
+    bool ok = t369_net_incoming_call(((handle *)(intptr_t)hp)->e, n);
+    (*env)->ReleaseStringUTFChars(env, number, n);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jboolean JNICALL Java_com_linxulate_t369emu_Native_netHangup(JNIEnv *env, jclass cls, jlong hp) {
+    (void)env; (void)cls;
+    return t369_net_remote_hangup(((handle *)(intptr_t)hp)->e) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jboolean JNICALL Java_com_linxulate_t369emu_Native_netSms(JNIEnv *env, jclass cls, jlong hp, jstring from, jstring text) {
+    (void)cls;
+    const char *f = (*env)->GetStringUTFChars(env, from, NULL), *t = (*env)->GetStringUTFChars(env, text, NULL);
+    bool ok = t369_net_sms(((handle *)(intptr_t)hp)->e, f, t);
+    (*env)->ReleaseStringUTFChars(env, from, f); (*env)->ReleaseStringUTFChars(env, text, t);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jint JNICALL Java_com_linxulate_t369emu_Native_netCallState(JNIEnv *env, jclass cls, jlong hp) {
+    (void)env; (void)cls;
+    return t369_net_call_state(((handle *)(intptr_t)hp)->e, NULL, 0);
 }
 JNIEXPORT jlong JNICALL Java_com_linxulate_t369emu_Native_storageWrites(JNIEnv *env, jclass cls, jlong hp) {
     (void)env; (void)cls;

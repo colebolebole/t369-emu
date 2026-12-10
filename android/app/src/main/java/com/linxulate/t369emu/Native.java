@@ -33,4 +33,9 @@ final class Native {
     static native boolean saveState(long h, String path);
     /** Counts the phone's storage writes (autosave when it changed and then stayed still). */
     static native long storageWrites(long h);
+    /** Fake network: incoming call (digits, + * #), the caller hangs up, a text (from digits or a name). */
+    static native boolean netCall(long h, String number);
+    static native boolean netHangup(long h);
+    static native boolean netSms(long h, String from, String text);
+    static native int netCallState(long h);       // 0 none, 1 ringing, 2 in a call
 }

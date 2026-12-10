@@ -21,6 +21,7 @@ final class Emulator implements Runnable {
     interface Listener {
         void onStatus(double speed, double load, long steps);
         void onStopped(String reason);
+        void onNetResult(String message);
     }
 
     private final String fwDir, diskImage, statePath;
@@ -28,6 +29,7 @@ final class Emulator implements Runnable {
     private final Listener listener;
     private long savedWrites;   // storage write count at the last save
     private final ConcurrentLinkedQueue<int[]> keyEvents = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<String[]> netEvents = new ConcurrentLinkedQueue<>();   // {kind, a, b}
     private final long[] keyDownAt = new long[64];       // steps when pressed, index row*8+col
     private final boolean[] keyUpWanted = new boolean[64];
     private volatile boolean running = true, paused, turbo, muted;
@@ -63,6 +65,11 @@ final class Emulator implements Runnable {
     void key(int row, int col, boolean down) {
         keyEvents.add(new int[] {row, col, down ? 1 : 0});
     }
+
+    /** Fake network requests from the UI thread; run on the emulator thread, result via onNetResult. */
+    void netCall(String number) { netEvents.add(new String[] {"call", number, null}); }
+    void netHangup() { netEvents.add(new String[] {"hangup", null, null}); }
+    void netSms(String from, String text) { netEvents.add(new String[] {"sms", from, text}); }
 
     private void saveState(long h) {
         long w = Native.storageWrites(h);
@@ -122,6 +129,13 @@ final class Emulator implements Runnable {
             else if (sw != savedWrites && now - seenWritesT > 2_000_000_000L) saveState(h);
             if (wasPaused || turbo != wasTurbo) { baseT = now; baseClock = Native.clock(h); wasPaused = false; wasTurbo = turbo; }
 
+            for (String[] ne; (ne = netEvents.poll()) != null; ) {
+                String r;
+                if (ne[0].equals("call")) r = Native.netCall(h, ne[1]) ? "The phone is ringing (" + ne[1] + ")." : "A call is already up: hang it up first.";
+                else if (ne[0].equals("hangup")) r = Native.netHangup(h) ? "The caller hung up." : "There is no call to hang up.";
+                else r = Native.netSms(h, ne[1], ne[2]) ? "Text sent from " + ne[1] + "." : "Could not send the text.";
+                listener.onNetResult(r);
+            }
             long steps = Native.steps(h);
             for (int[] ev; (ev = keyEvents.poll()) != null; ) {
                 int idx = (ev[0] * 8 + ev[1]) & 63;
