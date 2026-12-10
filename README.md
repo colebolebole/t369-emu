@@ -166,7 +166,7 @@ firmware. No fatal errors in a 5-billion-instruction session.
   | | c0 | c1 | c2 | c3 | c4 | c5 |
   |---|---|---|---|---|---|---|
   | r0 | Up | Right soft | Left | OK | Right | |
-  | r1 | Left soft | | Send (call) | | Clear (back) | Down |
+  | r1 | Left soft | | Send (call) | Down | Clear (back) | |
   | r2 | 0 | 1 | 2 | * | # | |
   | r3 | 3 | 4 | 5 | 6 | 9 | |
   | r4 | 7 | 8 | | Volume down | Volume up | |
@@ -362,6 +362,59 @@ found with a sampling profiler (symbolised from a linker map):
 The home-screen clock, the power/End key, saving the phone's files between runs, QWERTY keyboard
 and a fake network.
 
+## Phone specifications (what we've found so far)
+Everything here was read from the firmware package or found while emulating it; "probably"
+marks guesses.
+
+**The phone**
+| | |
+|---|---|
+| Model | Samsung **SGH-T369** (T-Mobile USA), a portrait phone with a side-sliding QWERTY keyboard |
+| Firmware | **T369UVJK3** (main image built Nov 2010): `BootGen.cla` (105 KB, first-stage loader), `T369UVJK3.cla` (24.7 MB, main image), `T369UVJK3.tfs` (36.4 MB file system package) + `.cfg` (its index), `T369UVJK3.def` (process/message names), `bpexec.bin` (64 KB) |
+| Platform | NXP (Philips) Nexperia **"Sysol 5210"** baseband, build tag `SYSOL_5210_PNX6511_EUROPE_LAB_MM`; chip table lists PCF5212/5213, PNX5221/5230, PNX6511/6711. USB vendor ID 0x04CC (Philips/NXP) |
+| CPU | **ARM946E-S** (ARMv5TE, ARM + Thumb, MPU, no MMU), 32 KB ITCM, 32 KB DTCM |
+| DSP | separate baseband DSP (core not identified): plays audio, generates tones, keeps the 20 ms audio clock; its code is downloaded at boot (skipped in the emulator) |
+| RAM | 32 MB external PSRAM / CellularRAM at `0x30000000`, plus on-chip RAM at `0x1C000000` (early-boot stack; size unknown) and 128 KB of on-chip graphics RAM at `0x60270000` |
+| Storage | 32 MB NOR flash at `0x20000000` (128 KB blocks; code + file system), and a **Samsung OneNAND** (1 Gbit) at `0x44000000` |
+| Memory card | microSD slot (driver HDLFC; card-detect on GPIO pin 5, active-low) |
+| Display | **240 × 320** portrait LCD, RGB565 (16-bit), Samsung **S6D04H0** driver chip; turns to landscape when the slide opens |
+| Keypad | 5 × 5 matrix (see "Keypad"): 2 soft keys, Send, Clear/Back, 4-way D-pad + OK, 0-9, `*`, `#`, volume up/down. End/power is a separate key on the power chip. 28-key QWERTY slide keyboard (codes 0x101-0x11C) |
+| Slide sensor | GPIO pin 9: low = closed (portrait), high = open (landscape UI) |
+| Power chip | I2C address **0x09** (PMU: power rails, charger, power key = interrupt status register 0x01 bit 6, IRQ 0) |
+| Clock chip | I2C **0x68**, DS1672-style 32-bit seconds counter (the firmware sets 2009-01-01 when it's empty) |
+| Other I2C devices | 0x4D (probably the audio amplifier), 0x25 (unknown) |
+| SIM | 1 SIM card interface at `0x50406000` (IRQ 30), GSM 11.11 |
+| Radio | GSM (network stack processes L2M, RR, MM, CC, SMS...). Bluetooth (EDR strings in the firmware) |
+| Camera | yes (camera key code, shutter/zoom/camera start sounds); sensor not identified |
+| Debug ports | two 16550-style UARTs; the debug one prints `IIIIIIII` (sync for Samsung's PC tool) |
+
+**Timing**
+- OS tick: one GSM frame, **4.615 ms**, from the timer block at `0x50501000` (IRQ 20); the
+  firmware sets the period to 5000, and the counter runs to 20000 per tick (4 × the period).
+- Audio is paced by the DSP: 40 ms buffer periods; its position clock counts 20 ms frames plus
+  1/8 ms steps.
+- In the emulator one phone second is `T369_CLOCK_HZ` = 2^18 clock units per 4.615 ms (~56.8 M);
+  the real CPU clock is not known.
+
+**Software**
+- RTOS with **73 tasks** and named processes (task table `0x300E12C4`, process table
+  `0x300E23E0`): GSM stack, MMI (user interface), HKBD (keyboard), HSC (LCD), HBAT (battery), FSS
+  (file system server), KVM (Java), MEL (melodies), GAUDIO (audio manager), HAU (audio driver),
+  COMIDI (MIDI synth), audio port, media player, SAP/SMCPROC (SIM)...
+- File system: Samsung **TFS4** (FAT-based) on XSR's STL; drive `/a/` holds **4230 files** (45 MB):
+  3751 `.ifg` images, 82 Mobile XMF and 31 MIDI sounds, 17 MP3s, 3 TrueType fonts
+  (Helvesegoe), web/MMS/Bluetooth data.
+- **Java ME**: MIDP 2.0 / CLDC 1.1 with JSR 75 (files, PIM), 82 (Bluetooth), 120 (messaging),
+  135 (media), 184 (3D). Bundled games: Holdem Demo (CyberHULL), COLLAPSE! Demo (RealArcade),
+  Midnight Pool 2 (Gameloft), plus T-Mobile MyAccount.
+- **Sound**: no hardware synth. MIDI and Mobile XMF are rendered on the ARM by a software
+  synthesizer (COMIDI, at 32 kHz stereo); MP3 is decoded on the ARM (44.1 kHz). Both go through the
+  audio port's ring buffer (0x5A00 bytes, 40 ms periods) to the DSP. Key beeps are DSP tone
+  segments (an 8 kHz oscillator; the default beep is ~1300 Hz). The firmware also carries Yamaha
+  MA-3/MA-5 (SMAF) names. Ringtones: 12 MP3s and a MIDI in `/a/sounds/default`; key tones (beep,
+  xylophone, voice...) and system sounds (alarm, SMS, power on/off, camera...) are MIDI/Mobile XMF.
+- Default UI: T-Mobile theme ("stick together" start-up animation, web2go), 12-hour clock.
+
 ## Hardware worked out so far
 | Address | What |
 |---|---|
@@ -379,7 +432,7 @@ and a fake network.
 | `0x50303000` | GPIO / external interrupts (IRQ 0): pin config bytes +0x00…, input levels +0x70 |
 | `0x50405000` / `0x5040F000` | **I2C masters** (IRQ 28 / 6), NXP PNX/LPC32xx register layout |
 | `0x50290000` | device, IRQ 10 |
-| `0x50302000` | **interrupt controller**: +0x00 active source ×4 (byte), +0x04 current level (7 = idle), +0x08 write 0x80 = ack, +0x10 enable mask (1 = on), +0x80+4n per-source config (bit 6 enable, low bits priority), +0x800 power/sleep |
+| `0x50302000` | **interrupt controller** (64 sources; 32-63 via the secondary controller `0x50290000`): +0x00 active source ×4 (read = acknowledge), +0x04 current level (7 = idle), +0x08 write 0x80 = end of interrupt, +0x10 **mask** (1 = masked), +0x80+4n per-source config (low bits priority), +0x800 power/sleep |
 | `0x50403000` / `0x50404000` | **16550-style UARTs** (IRQ 23 / 22); debug output on 0x50403000 |
 | `0x50405000` | device, IRQ 28 |
 | `0x50409000` / `0x5040A000` | twin devices, IRQ 18 / 17 |
@@ -389,9 +442,13 @@ and a fake network.
 | `0x50502000` | timer, routed to FIQ (IRQ 31; FIQ handler is an empty stub) |
 | `0x50503000` | reset control; bit 2 = DSP reset |
 | `0x50504000` | system control (boot mode bits, ready handshake at +0x2C) |
-| `0x50700000` | DTCM after the firmware moves it there |
-| `0x60000000` | DSP shared memory (boot mailbox `0x90012411`; commands at +0x654) |
-| `0x60100000` | DSP host interface: +0x00 bit 0 mailbox free, bit 1 reply ready; +0x04 reply |
+| `0x50406000` | SIM card interface (driver 0x0C, IRQ 30; activation via +0x800) |
+| `0x50505000` | DSP doorbells and flags: +0x00 / +0x0C ARM-to-DSP doorbells (bit 10 = audio buffer queued, bit 4 = clock query), +0x18 DSP status (bit 0 peer ready, bit 10 frame event, bits 5+6 tone segment done), +0x1C DSP events (bit 10/8 audio buffer played); +0x18/+0x1C are write-0-to-clear (IRQ 19) |
+| `0x50507000` | keypad controller (IRQ 16): 8 row registers at +0x40 (pressed-column bits), +0x08 bit 0 = no new data |
+| `0x50700000` | DTCM (32 KB) after the firmware moves it there |
+| `0x60000000` | DSP shared memory: boot mailbox `0x90012411`; commands at +0x654; tone segment at +0x62; audio position +0x834, interrupt target +0x838; audio clock +0x900 (20 ms frames) and high byte of +0x654 (1/8 ms) |
+| `0x60100000` | DSP host interface: +0x00 bit 0 mailbox free, bit 1 reply ready; +0x04 reply; +0x08 command (0x2003 = report clock) |
+| `0x60270000` | on-chip graphics RAM (128 KB, tiles for the LCD transfer) |
 
 CPU: **ARM946E-S**. Chip vendor: almost certainly **NXP** (Philips). The I2C controllers use NXP's PNX/LPC32xx register layout, peripherals use NXP's 0xFxx register convention, and the USB device descriptor uses vendor ID
 `0x04CC` (Philips/NXP Semiconductors), which points at an NXP baseband platform.
